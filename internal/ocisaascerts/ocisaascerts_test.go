@@ -407,3 +407,14 @@ func TestRootFingerprintIsTheSHA256OfTheRootKeysBytes(t *testing.T) {
 		t.Errorf("%s %v", got, err)
 	}
 }
+
+// What the real runner keeps of a program's output is capped, however much the program prints, and the program still runs to its end.
+func TestTheRealRunnerCapsWhatItKeepsOfTheOutput(t *testing.T) {
+	out, exit, err := realExec(context.Background(), Env, "/bin/sh", "-c", "head -c 1500000 /dev/zero | tr '\\0' x; echo tail >&2; exit 4")
+	if err != nil || exit != 4 {
+		t.Fatalf("exit %d, err %v", exit, err)
+	}
+	if len(out) != maxCaptured {
+		t.Errorf("kept %d bytes, want %d", len(out), maxCaptured)
+	}
+}

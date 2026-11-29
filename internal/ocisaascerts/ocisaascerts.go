@@ -21,7 +21,6 @@ package ocisaascerts
 import (
 	"archive/tar"
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -437,19 +436,20 @@ func writeNew(path string, b []byte, mode os.FileMode) error {
 	return f.Close()
 }
 
-// capped keeps the first maxCaptured bytes written to it and drops the rest.
-type capped struct{ bytes.Buffer }
+// capped keeps the first maxCaptured bytes written to it and drops the rest. It must not embed bytes.Buffer: that would promote its
+// ReadFrom, which os/exec's copy uses in place of Write, and the cap would never apply.
+type capped struct{ buf []byte }
 
 func (c *capped) Write(p []byte) (int, error) {
-	if room := maxCaptured - c.Len(); room > 0 {
-		if len(p) > room {
-			c.Buffer.Write(p[:room])
-		} else {
-			c.Buffer.Write(p)
-		}
+	keep := p
+	if room := maxCaptured - len(c.buf); len(keep) > room {
+		keep = keep[:max(room, 0)]
 	}
+	c.buf = append(c.buf, keep...)
 	return len(p), nil
 }
+
+func (c *capped) String() string { return string(c.buf) }
 
 // realExec runs the program as the agent's child (root), with exactly env.
 func realExec(ctx context.Context, env []string, name string, args ...string) (string, int, error) {
