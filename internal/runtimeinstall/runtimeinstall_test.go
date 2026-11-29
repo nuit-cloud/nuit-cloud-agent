@@ -145,3 +145,26 @@ func TestParseParamsKnowsArchitecturesAndStaysCompatible(t *testing.T) {
 		t.Error("file naming")
 	}
 }
+
+func TestStageBundleFetchesOnlyTheBundleAndChecksIt(t *testing.T) {
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path)
+		w.Write([]byte("bundle bytes"))
+	}))
+	defer srv.Close()
+	path, cleanup, err := Stager{BaseURL: srv.URL, Dir: t.TempDir()}.StageBundle(context.Background(), params("bundle bytes", "unused"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "bundle bytes" || len(asked) != 1 || asked[0] != "/api/agent/download/"+BundleFile {
+		t.Errorf("%q %q", b, asked)
+	}
+	cleanup()
+	if _, err := os.Stat(path); err == nil {
+		t.Error("cleanup left the bundle behind")
+	}
+	if _, _, err := (Stager{BaseURL: srv.URL, Dir: t.TempDir()}).StageBundle(context.Background(), params("other bytes", "unused")); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Errorf("a bundle that does not match was accepted: %v", err)
+	}
+}

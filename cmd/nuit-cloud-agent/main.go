@@ -25,6 +25,7 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ingress"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/loop"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/observe"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/ocisaascerts"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runner"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
@@ -195,17 +196,18 @@ func run(args []string) error {
 		Route:       c.Route,
 		ClockOffset: c.ClockOffset,
 		Runner: runner.Runner{
-			Version:      version,
-			Survey:       func(ctx context.Context) survey.Report { return survey.Collect(ctx, survey.Real()) },
-			Profiles:     profiles.Runner{},
-			PlatformURL:  c.BaseURL,
-			Runtime:      runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")},
-			ControlPlane: controlplane.Provisioner{Source: c, Fetcher: runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")}, StageDir: filepath.Join(*dir, "stage"), PlatformURL: c.BaseURL},
-			Ingress:      ingress.Provisioner{Source: c},
-			Updater:      update.Updater{BaseURL: c.BaseURL, HTTP: c, ExePath: exe, StateDir: *dir, Version: version, Arch: runtime.GOARCH, State: st},
-			Keys:         st,
-			Volumes:      volume.Mover{Platform: c},
-			Restart:      restart,
+			Version:             version,
+			Survey:              func(ctx context.Context) survey.Report { return survey.Collect(ctx, survey.Real()) },
+			Profiles:            profiles.Runner{},
+			PlatformURL:         c.BaseURL,
+			Runtime:             runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")},
+			ControlPlane:        controlplane.Provisioner{Source: c, Fetcher: runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")}, StageDir: filepath.Join(*dir, "stage"), PlatformURL: c.BaseURL},
+			Ingress:             ingress.Provisioner{Source: c},
+			Updater:             update.Updater{BaseURL: c.BaseURL, HTTP: c, ExePath: exe, StateDir: *dir, Version: version, Arch: runtime.GOARCH, State: st},
+			Keys:                st,
+			Volumes:             volume.Mover{Platform: c},
+			OCISaaSCertificates: ocisaascerts.Installer{Bundles: runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")}, WorkDir: filepath.Join(*dir, "stage")},
+			Restart:             restart,
 		},
 		Guard:   update.Guard{ExePath: exe, Version: version, State: st},
 		Restart: stop, // the service manager starts the agent again; the new binary is what runs

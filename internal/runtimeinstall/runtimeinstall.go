@@ -130,6 +130,29 @@ func (s Stager) Stage(ctx context.Context, p Params) (env []string, cleanup func
 	}, cleanup, nil
 }
 
+// StageBundle downloads and checks the pinned bundle alone (not containerd or crictl), for a task that needs only what is inside it (the
+// oci-saas-certificates task runs the bundle's own installer). It returns the bundle's path and a function that removes it; nothing is
+// returned unless the checksum matched. The root fingerprint is the caller's to check: it needs the bundle unpacked.
+func (s Stager) StageBundle(ctx context.Context, p Params) (bundle string, cleanup func(), err error) {
+	if p.Arch != "" && p.Arch != hostArch() {
+		return "", nil, fmt.Errorf("these runtime files are for %s and this machine is %s", p.Arch, hostArch())
+	}
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return "", nil, err
+	}
+	dir, err := os.MkdirTemp(s.Dir, "bundle-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup = func() { os.RemoveAll(dir) }
+	bundle, err = s.fetch(ctx, named(BundleFile, p.Arch), filepath.Join(dir, BundleFile), p.BundleSHA256, maxBundleBytes)
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return bundle, cleanup, nil
+}
+
 // hostArch is this machine's architecture as the platform names it. A variable so tests can stand in for another machine.
 var hostArch = func() string { return runtime.GOARCH }
 

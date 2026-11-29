@@ -25,6 +25,7 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/hostname"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ingress"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/lanscan"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/ocisaascerts"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/rootconsole"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
@@ -101,6 +102,9 @@ type Runner struct {
 	// SSHKeys removes unknown keys from the login account's authorized_keys (ssh-key-remove): its zero value works on the real machine
 	// (/etc/passwd, a transient systemd unit for the write); tests give it a scratch root and a stub writer.
 	SSHKeys sshkeyremove.Remover
+	// OCISaaSCertificates puts renewed signing certificates or a root rotation's keys files in place on a Nuit Container Service node with the
+	// pinned bundle's own installer (oci-saas-certificates): it needs the bundle stager and a work directory; tests give it fakes.
+	OCISaaSCertificates ocisaascerts.Installer
 	// Restart is set when a task has changed the agent itself (an update), so the loop restarts it after reporting.
 	Restart *atomic.Bool
 	Now     func() time.Time
@@ -111,7 +115,7 @@ func (r Runner) RestartRequested() bool { return r.Restart != nil && r.Restart.L
 
 // Names is the catalog: what this agent can do.
 func (r Runner) Names() []string {
-	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", "ssh-key-remove"}
+	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", "ssh-key-remove", ocisaascerts.Name}
 }
 
 // Run performs one task, bounded by its timeout, and says how it went. It never panics the agent: a task that blows up is a
@@ -172,6 +176,8 @@ func (r Runner) Run(ctx context.Context, task *taskverify.Task) (report client.R
 		return r.rootConsole(ctx, task)
 	case "ssh-key-remove":
 		return r.sshKeyRemove(ctx, task)
+	case ocisaascerts.Name:
+		return r.ociSaaSCertificates(ctx, task)
 	}
 	return client.Report{Status: "failed", ExitCode: &one, Output: "unknown task " + task.Name}
 }
@@ -1129,6 +1135,38 @@ func (r Runner) sshKeyRemove(ctx context.Context, task *taskverify.Task) client.
 		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
 	}
 	return client.Report{Status: "done", ExitCode: &zero, Output: res.Summary(), Result: res}
+}
+
+// ociSaaSCertificates runs the pinned oci-saas bundle's installer with one fixed option (--renew-certificates or --trust-keys) and the public
+// files the task carries, then reads the node's trust status (nuit-cloud/nuit-cloud#8). The params are checked again here (exactly action,
+// files and runtime; the action's file names and no others, each 1 byte to 64 KiB); anything else changes nothing. A refusal by the installer
+// is a failed task with the installer's output and the trust status, never a crash.
+func (r Runner) ociSaaSCertificates(ctx context.Context, task *taskverify.Task) client.Report {
+	one, zero := 1, 0
+	p, err := ocisaascerts.Parse(task.Params)
+	if err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+	}
+	res, exit, err := r.OCISaaSCertificates.Run(ctx, p)
+	if res == nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+	}
+	if err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error(), Result: res}
+	}
+	if res.Refused {
+		out := fmt.Sprintf("the bundle's installer refused --%s (exit %d); it changes nothing when it refuses", p.Action, exit)
+		if last := lastLine(res.InstallerOutput); last != "" {
+			out += ": " + profiles.Truncate(last, 512)
+		}
+		return client.Report{Status: "failed", ExitCode: &exit, Output: out, Result: res}
+	}
+	return client.Report{Status: "done", ExitCode: &zero, Output: fmt.Sprintf("the bundle's installer took the files (--%s)", p.Action), Result: res}
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 // firewallConfirm completes the baseline firewall once the platform has tested from outside.
