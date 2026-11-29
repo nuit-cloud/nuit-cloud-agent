@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -102,7 +103,10 @@ type ClockFacts struct {
 
 // RuntimeFacts is the `runtime` observation: the processes (supervisors) the runtime's own `leftovers` command finds serving no container.
 type RuntimeFacts struct {
+	// LeftoverSupervisors is sent (an empty list when there are none) unless LeftoversError is set; then it is left out (see MarshalJSON).
 	LeftoverSupervisors []int `json:"leftoverSupervisors"`
+	// LeftoversError says why `leftovers` could not be read on a machine that has the runtime binary.
+	LeftoversError string `json:"leftoversError,omitempty"`
 	// BundleSHA256 is the installed runtime bundle's checksum; empty (and left out) when unrecorded, unreadable or not a checksum.
 	BundleSHA256 string `json:"bundleSha256,omitempty"`
 	// FileSecrets says the runtime takes file-mounted secrets from FileSecretsDir (its running containerd has that kubelet dir, and the
@@ -119,6 +123,24 @@ type RuntimeFacts struct {
 	// Trust is what guest-artifacts says about the node's artifact and policy keys and certificates (nuit-cloud/nuit-cloud#8); left out
 	// on a machine without guest-artifacts.
 	Trust *TrustFacts `json:"trust,omitempty"`
+}
+
+// MarshalJSON leaves leftoverSupervisors out when leftovers could not be read (an unknown list is not an empty one), and sends an empty
+// list, not null, when there are none.
+func (f RuntimeFacts) MarshalJSON() ([]byte, error) {
+	type plain RuntimeFacts
+	var pids *[]int
+	if f.LeftoversError == "" {
+		p := f.LeftoverSupervisors
+		if p == nil {
+			p = []int{}
+		}
+		pids = &p
+	}
+	return json.Marshal(struct {
+		plain
+		LeftoverSupervisors *[]int `json:"leftoverSupervisors,omitempty"`
+	}{plain(f), pids})
 }
 
 // DNSAnswer is one resolver's answer for one name: whether it returned an address.
@@ -189,12 +211,34 @@ type Collector struct {
 	Now func() time.Time
 }
 
+// RunError is a command that failed: its exit code (-1 when it did not exit on its own or could not be started), the tail of its stderr
+// (at most maxRunStderr bytes) and the underlying error.
+type RunError struct {
+	Exit   int
+	Stderr string
+	Err    error
+}
+
+func (e *RunError) Error() string { return e.Err.Error() }
+func (e *RunError) Unwrap() error { return e.Err }
+
+// maxRunStderr bounds what is kept of a command's stderr (its tail).
+const maxRunStderr = 4 << 10
+
 func realRun(ctx context.Context, name string, args ...string) (string, error) {
 	var out bytes.Buffer
+	errOut := &tailBuffer{limit: maxRunStderr}
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdout = &out
-	err := cmd.Run()
-	return out.String(), err
+	cmd.Stdout, cmd.Stderr = &out, errOut
+	if err := cmd.Run(); err != nil {
+		exit := -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() >= 0 {
+			exit = ee.ExitCode()
+		}
+		return out.String(), &RunError{Exit: exit, Stderr: string(errOut.buf), Err: err}
+	}
+	return out.String(), nil
 }
 
 // Real is a Collector on this machine.
@@ -311,32 +355,21 @@ func (c Collector) Collect(ctx context.Context, kind string) (any, string, error
 	return facts, facts.Version(), nil
 }
 
-// runtime asks the runtime what it has left behind. A machine without the runtime (or one whose answer cannot be read) reports nothing at all, which is
-// not the same as reporting none.
+// runtime asks the runtime what it has left behind. A machine without the runtime binary reports nothing at all, which is not the same as
+// reporting none. A machine with it whose `leftovers` fails or prints something else still reports, with leftoversError saying why and no
+// list, and the facts that do not depend on leftovers.
 func (c Collector) runtime(ctx context.Context) (any, string, error) {
-	out, err := c.Run(ctx, RuntimeBinary, "--root", RuntimeRoot, "leftovers")
-	if err != nil {
+	pids, leftoversErr := c.leftovers(ctx)
+	if leftoversErr != "" && (c.FileExists == nil || !c.FileExists(RuntimeBinary)) {
 		return nil, "", nil
-	}
-	var parsed struct {
-		Leftovers []struct {
-			PID int `json:"pid"`
-		} `json:"leftovers"`
-	}
-	if json.Unmarshal([]byte(out), &parsed) != nil {
-		return nil, "", nil
-	}
-	pids := []int{}
-	for _, l := range parsed.Leftovers {
-		pids = append(pids, l.PID)
-	}
-	sort.Ints(pids)
-	if len(pids) > 16 {
-		pids = pids[:16]
 	}
 	parts := make([]string, len(pids))
 	for i, p := range pids {
 		parts[i] = strconv.Itoa(p)
+	}
+	leftoversKey := strings.Join(parts, ",")
+	if leftoversErr != "" {
+		leftoversKey = "err=" + leftoversErr
 	}
 	bundle := ""
 	if c.ReadBundleRecord != nil {
@@ -344,14 +377,14 @@ func (c Collector) runtime(ctx context.Context) (any, string, error) {
 			bundle = strings.TrimSpace(text)
 		}
 	}
-	facts := RuntimeFacts{LeftoverSupervisors: pids, BundleSHA256: bundle}
-	key := strings.Join(parts, ",") + "|" + bundle
+	facts := RuntimeFacts{LeftoverSupervisors: pids, LeftoversError: leftoversErr, BundleSHA256: bundle}
+	key := leftoversKey + "|" + bundle
 	// only the exact directory the profile makes counts: any other value (a kubelet's, or one set by hand) is not where the platform writes
 	if c.RuntimeKubeletDir != nil && c.RuntimeKubeletDir(ctx) == FileSecretsDir {
 		facts.FileSecrets, facts.FileSecretsDir = true, FileSecretsDir
 		key += "|files=" + FileSecretsDir
 	}
-	// only a machine with the runtime gets here (leftovers answered), so a pool node's volumes are listed and no other machine's
+	// only a machine with the runtime gets here (leftovers answered, or the binary is there), so a pool node's volumes are listed and no other machine's
 	if c.VolumesRoot != "" {
 		if disks, capped, ok := volumeDisks(c.VolumesRoot); ok {
 			facts.VolumeDisks, facts.VolumeDisksCapped = &disks, capped
@@ -366,6 +399,43 @@ func (c Collector) runtime(ctx context.Context) (any, string, error) {
 	sum := sha256.Sum256([]byte(key))
 	version := "r" + hex.EncodeToString(sum[:])[:12]
 	return facts, version, nil
+}
+
+// leftovers runs the runtime's `leftovers`: the supervisor pids (sorted, at most 16), or a short message saying why they could not be read.
+func (c Collector) leftovers(ctx context.Context) ([]int, string) {
+	out, err := c.Run(ctx, RuntimeBinary, "--root", RuntimeRoot, "leftovers")
+	if err != nil {
+		var re *RunError
+		if errors.As(err, &re) && re.Exit >= 0 {
+			msg := "exit " + strconv.Itoa(re.Exit)
+			if line := lastLine([]byte(re.Stderr)); line != "" {
+				msg += ": " + line
+			}
+			return nil, capMessage(msg)
+		}
+		return nil, capMessage("could not run: " + err.Error())
+	}
+	var parsed struct {
+		Leftovers *[]struct {
+			PID int `json:"pid"`
+		} `json:"leftovers"`
+	}
+	if json.Unmarshal([]byte(out), &parsed) != nil || parsed.Leftovers == nil {
+		first := strings.TrimSpace(out)
+		if len(first) > 200 {
+			first = strings.ToValidUTF8(first[:200], "")
+		}
+		return nil, capMessage("output was not the expected JSON: " + first)
+	}
+	pids := []int{}
+	for _, l := range *parsed.Leftovers {
+		pids = append(pids, l.PID)
+	}
+	sort.Ints(pids)
+	if len(pids) > 16 {
+		pids = pids[:16]
+	}
+	return pids, ""
 }
 
 // taskKeys reads the ids of the keys the agent trusts from its own state: nothing on the machine is asked. An agent that trusts no key
