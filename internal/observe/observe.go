@@ -116,6 +116,9 @@ type RuntimeFacts struct {
 	VolumeDisks *[]VolumeDisk `json:"volumeDisks,omitempty"`
 	// VolumeDisksCapped says there were more than MaxVolumeDisks and only the first were listed.
 	VolumeDisksCapped bool `json:"volumeDisksCapped,omitempty"`
+	// Trust is what guest-artifacts says about the node's artifact and policy keys and certificates (nuit-cloud/nuit-cloud#8); left out
+	// on a machine without guest-artifacts.
+	Trust *TrustFacts `json:"trust,omitempty"`
 }
 
 // DNSAnswer is one resolver's answer for one name: whether it returned an address.
@@ -178,6 +181,12 @@ type Collector struct {
 	RuntimeKubeletDir func(ctx context.Context) string
 	// VolumesRoot is where the runtime keeps persistent volume images (volume.DefaultRoot); "" means they are not listed.
 	VolumesRoot string
+	// TrustExec runs guest-artifacts for the runtime observation's trust; nil means trust is not read.
+	TrustExec TrustExec
+	// FileExists says whether a regular file is there (GuestArtifactsBinary decides whether trust is read).
+	FileExists func(path string) bool
+	// Now is the time trust is observed at; nil is time.Now.
+	Now func() time.Time
 }
 
 func realRun(ctx context.Context, name string, args ...string) (string, error) {
@@ -196,7 +205,8 @@ func Real() Collector {
 	}, ReadFirewallRules: func() (string, error) {
 		b, err := os.ReadFile(FirewallRules)
 		return string(b), err
-	}, ReadIngressState: readIngressState, ListDir: listFiles, RuntimeKubeletDir: realRuntimeKubeletDir, VolumesRoot: volume.DefaultRoot}
+	}, ReadIngressState: readIngressState, ListDir: listFiles, RuntimeKubeletDir: realRuntimeKubeletDir, VolumesRoot: volume.DefaultRoot,
+		TrustExec: realTrustExec, FileExists: fileExists}
 }
 
 // realRuntimeKubeletDir reads the environment of the runtime's running containerd (systemd's main process of containerd-ocisaas): the
@@ -347,6 +357,11 @@ func (c Collector) runtime(ctx context.Context) (any, string, error) {
 			facts.VolumeDisks, facts.VolumeDisksCapped = &disks, capped
 			key += volumeDisksKey(disks, capped)
 		}
+	}
+	// only a machine with the runtime gets here, and of those only one with guest-artifacts reports its trust
+	if trust := c.trust(ctx); trust != nil {
+		facts.Trust = trust
+		key += trust.key()
 	}
 	sum := sha256.Sum256([]byte(key))
 	version := "r" + hex.EncodeToString(sum[:])[:12]
