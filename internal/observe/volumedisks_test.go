@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -102,14 +103,18 @@ func TestTheRuntimeObservationListsOnlyTheVolumeImagesTheVolumeTasksName(t *test
 		{Volume: tenantA + "/pg_17.main-2.img", SizeBytes: 4096, Modified: "2026-11-29T14:00:00Z"},
 		{Volume: tenantB + "/cache.img", SizeBytes: 0, Modified: "2026-11-29T14:00:00Z"},
 	}
-	if fmt.Sprint(*f.VolumeDisks) != fmt.Sprint(want) || f.VolumeDisksCapped {
+	if fmt.Sprint(withoutAllocated(*f.VolumeDisks)) != fmt.Sprint(want) || f.VolumeDisksCapped {
 		t.Errorf("listed %+v (capped %t)", *f.VolumeDisks, f.VolumeDisksCapped)
 	}
 	if _, ok := m["volumeDisksCapped"]; ok {
 		t.Errorf("a list that is not capped says so: %v", m)
 	}
 	first := m["volumeDisks"].([]any)[0].(map[string]any)
-	if len(first) != 3 || first["volume"] != tenantA+"/data.img" || first["sizeBytes"] != float64(1<<30) || first["modified"] != "2026-11-29T14:00:00Z" {
+	fields := 3
+	if blocksKnown() {
+		fields = 4
+	}
+	if len(first) != fields || first["volume"] != tenantA+"/data.img" || first["sizeBytes"] != float64(1<<30) || first["modified"] != "2026-11-29T14:00:00Z" {
 		t.Errorf("the wire shape is %v", first)
 	}
 	if !versionOK.MatchString(v) {
@@ -218,5 +223,145 @@ func TestVolumeDisksAreSentOnlyByARuntimeNodeThatCanListThem(t *testing.T) {
 	write(t, file, 1)
 	if _, _, m := runtimeFacts(t, poolNode(file)); m["volumeDisks"] != nil {
 		t.Errorf("a file as the volumes directory was listed: %v", m)
+	}
+}
+
+// blocksKnown says whether this system tells the agent a file's blocks (Linux, where nodes run, and macOS, where the tests run).
+func blocksKnown() bool { return runtime.GOOS == "linux" || runtime.GOOS == "darwin" }
+
+func withoutAllocated(disks []VolumeDisk) []VolumeDisk {
+	out := make([]VolumeDisk, len(disks))
+	for i, d := range disks {
+		d.AllocatedBytes = nil
+		out[i] = d
+	}
+	return out
+}
+
+// writeAt writes n real bytes into an image at off, to disk, so its blocks are allocated.
+func writeAt(t *testing.T, path string, off int64, n int) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	for i := range buf {
+		buf[i] = byte(i%251 + 1)
+	}
+	if _, err := f.WriteAt(buf, off); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A volume image is sparse: its apparent size is what the volume can hold, and allocatedBytes is what it really occupies on the host,
+// which grows as the volume is written. A system that cannot tell leaves the field out rather than sending a guess.
+func TestEachVolumeDiskSaysHowMuchOfItsImageIsAllocatedOnTheHost(t *testing.T) {
+	root := t.TempDir()
+	img := filepath.Join(root, tenantA, "data.img")
+	write(t, img, 1<<30)
+
+	f, _, m := runtimeFacts(t, poolNode(root))
+	d := (*f.VolumeDisks)[0]
+	wire := m["volumeDisks"].([]any)[0].(map[string]any)
+	if !blocksKnown() {
+		if _, ok := wire["allocatedBytes"]; ok || d.AllocatedBytes != nil {
+			t.Fatalf("a system without block counts sent allocatedBytes: %v", wire)
+		}
+		return
+	}
+	if d.AllocatedBytes == nil {
+		t.Fatalf("no allocatedBytes: %v", wire)
+	}
+	sparse := *d.AllocatedBytes
+	if sparse < 0 || sparse >= 1<<20 || wire["allocatedBytes"] != float64(sparse) {
+		t.Errorf("a 1 GiB image holding 15 bytes is allocated %d (wire %v)", sparse, wire["allocatedBytes"])
+	}
+
+	writeAt(t, img, 100<<20, 8<<20)
+	f, _, m = runtimeFacts(t, poolNode(root))
+	written := *(*f.VolumeDisks)[0].AllocatedBytes
+	if written < sparse+8<<20 || written > 1<<30+1<<20 {
+		t.Errorf("after 8 MiB written the image is allocated %d (was %d)", written, sparse)
+	}
+	if (*f.VolumeDisks)[0].SizeBytes != 1<<30 {
+		t.Errorf("writing inside the image changed its apparent size: %d", (*f.VolumeDisks)[0].SizeBytes)
+	}
+
+	// a link to an image is still not a volume disk, so a link cannot make the agent report another file's blocks
+	if err := os.Symlink(img, filepath.Join(root, tenantA, "link.img")); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, _ = runtimeFacts(t, poolNode(root)); len(*f.VolumeDisks) != 1 {
+		t.Errorf("a link was listed: %+v", *f.VolumeDisks)
+	}
+}
+
+// The version follows allocatedBytes only by which step it is in (one percent of the apparent size, at least 4 MiB): a write within a
+// step leaves it alone, crossing into the next step moves it, and a disk whose allocation is not known keeps the key it had before.
+func TestTheVersionFollowsAllocatedBytesOnlyInSteps(t *testing.T) {
+	key := func(size, allocated int64) string {
+		return volumeDisksKey([]VolumeDisk{{Volume: tenantA + "/data.img", SizeBytes: size, Modified: "2026-11-29T14:00:00Z", AllocatedBytes: &allocated}}, false)
+	}
+	const gib = int64(1) << 30
+	onePercent := gib / 100 // 10737418 bytes, more than 4 MiB
+	for _, c := range []struct {
+		name       string
+		size, a, b int64
+		same       bool
+	}{
+		{"a few small writes into a 1 GiB volume", gib, 0, 4096 * 3, true},
+		{"writes up to just short of one percent", gib, 1, onePercent - 1, true},
+		{"crossing one percent", gib, onePercent - 1, onePercent, false},
+		{"within the fortieth percent", gib, 40 * onePercent, 41*onePercent - 1, true},
+		{"filling up", gib, 40 * onePercent, 90 * onePercent, false},
+		{"a small volume: within 4 MiB", 100 << 20, 0, 4<<20 - 1, true},
+		{"a small volume: crossing 4 MiB", 100 << 20, 4<<20 - 1, 4 << 20, false},
+		{"an empty image: within 4 MiB", 0, 0, 4<<20 - 1, true},
+		{"an empty image: crossing 4 MiB", 0, 4<<20 - 1, 4 << 20, false},
+	} {
+		if got := key(c.size, c.a) == key(c.size, c.b); got != c.same {
+			t.Errorf("%s: %d then %d allocated, same key %t", c.name, c.a, c.b, got)
+		}
+	}
+
+	unknown := volumeDisksKey([]VolumeDisk{{Volume: tenantA + "/data.img", SizeBytes: gib, Modified: "2026-11-29T14:00:00Z"}}, false)
+	if unknown != "|volumes capped=false|"+tenantA+"/data.img,1073741824,2026-11-29T14:00:00Z" {
+		t.Errorf("a disk without allocatedBytes has the key %q", unknown)
+	}
+}
+
+// End to end on a real image: small writes inside a volume do not resend the observation; writing enough to cross a step does.
+func TestSmallWritesDoNotMoveTheRuntimeVersionButAFillingVolumeDoes(t *testing.T) {
+	if !blocksKnown() {
+		t.Skip("no block counts on " + runtime.GOOS)
+	}
+	root := t.TempDir()
+	img := filepath.Join(root, tenantA, "data.img")
+	write(t, img, 1<<30)
+	when := time.Date(2026, 11, 29, 14, 5, 0, 0, time.UTC)
+	at := func() {
+		if err := os.Chtimes(img, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at()
+	c := poolNode(root)
+	_, v0, _ := runtimeFacts(t, c)
+	for i := int64(1); i <= 4; i++ {
+		writeAt(t, img, i<<20, 4096)
+	}
+	at()
+	if _, v, _ := runtimeFacts(t, c); v != v0 {
+		t.Errorf("16 KiB written into a 1 GiB volume moved the version")
+	}
+	writeAt(t, img, 200<<20, 32<<20)
+	at()
+	if _, v, _ := runtimeFacts(t, c); v == v0 {
+		t.Errorf("32 MiB written into a 1 GiB volume did not move the version")
 	}
 }

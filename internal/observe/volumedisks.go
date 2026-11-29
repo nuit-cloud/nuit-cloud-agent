@@ -19,10 +19,15 @@ import (
 const MaxVolumeDisks = 500
 
 // VolumeDisk is one persistent volume image on a Nuit Container Service node (nuit-cloud/nuit-cloud#225): its name as the volume tasks
-// take it (`t-<tenant uuid>/<name>.img`), its apparent size and when it was last written, to the hour. Nothing inside it is read.
+// take it (`t-<tenant uuid>/<name>.img`), its apparent size, how much of it is allocated on the host (nuit-cloud/nuit-cloud#231) and when
+// it was last written, to the hour. Nothing inside it is read.
 type VolumeDisk struct {
 	Volume    string `json:"volume"`
 	SizeBytes int64  `json:"sizeBytes"`
+	// AllocatedBytes is what the image really occupies on the host's disk (its blocks: the images are sparse), an upper bound on what is
+	// used inside the volume. Left out where the agent cannot tell (a system without a block count); the observation's version follows it
+	// only in steps (allocatedStep), so ordinary writes do not resend it while a volume filling up does.
+	AllocatedBytes *int64 `json:"allocatedBytes,omitempty"`
 	// Modified is the image's modification time rounded down to the hour, in UTC (RFC 3339): a disk a pod is writing moves it at most
 	// once an hour, so the observation is not resent at every read.
 	Modified string `json:"modified"`
@@ -65,7 +70,11 @@ func volumeDisks(root string) (disks []VolumeDisk, capped bool, ok bool) {
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			disks = append(disks, VolumeDisk{Volume: name, SizeBytes: info.Size(), Modified: info.ModTime().UTC().Truncate(time.Hour).Format(time.RFC3339)})
+			d := VolumeDisk{Volume: name, SizeBytes: info.Size(), Modified: info.ModTime().UTC().Truncate(time.Hour).Format(time.RFC3339)}
+			if n, ok := allocatedBytes(info); ok {
+				d.AllocatedBytes = &n
+			}
+			disks = append(disks, d)
 		}
 	}
 	sort.Slice(disks, func(i, j int) bool { return disks[i].Volume < disks[j].Volume })
@@ -75,12 +84,29 @@ func volumeDisks(root string) (disks []VolumeDisk, capped bool, ok bool) {
 	return disks, capped, true
 }
 
-// volumeDisksKey is what was reported, for the runtime observation's version: the same list gives the same key.
+// minAllocatedStep is the smallest step the version follows allocatedBytes in.
+const minAllocatedStep = 4 << 20
+
+// allocatedStep is the step the runtime observation's version follows a disk's allocatedBytes in: one percent of its apparent size, and
+// never less than 4 MiB. A write that stays within a step leaves the version as it was; filling a volume crosses a step at least every
+// percent of it, so a volume filling up is resent as it fills.
+func allocatedStep(sizeBytes int64) int64 {
+	if step := sizeBytes / 100; step > minAllocatedStep {
+		return step
+	}
+	return minAllocatedStep
+}
+
+// volumeDisksKey is what was reported, for the runtime observation's version: the same list gives the same key, and allocatedBytes counts
+// only by which step it is in. A disk whose allocation is not known keeps the key it had before allocatedBytes was sent.
 func volumeDisksKey(disks []VolumeDisk, capped bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "|volumes capped=%t", capped)
 	for _, d := range disks {
 		fmt.Fprintf(&b, "|%s,%d,%s", d.Volume, d.SizeBytes, d.Modified)
+		if d.AllocatedBytes != nil {
+			fmt.Fprintf(&b, ",a%d", *d.AllocatedBytes/allocatedStep(d.SizeBytes))
+		}
 	}
 	return b.String()
 }
