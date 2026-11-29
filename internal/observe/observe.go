@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/volume"
 )
 
 // Kind names.
@@ -29,7 +31,8 @@ const (
 	Network = "network"
 	// Clock is how far this machine's clock is ahead of the platform's.
 	Clock = "clock"
-	// Runtime is what the container runtime on this machine has left behind: supervisors that serve no container (and so hold disks locked).
+	// Runtime is what the container runtime on this machine has left behind: supervisors that serve no container (and so hold disks locked),
+	// and the persistent volume images it keeps (VolumeDisks).
 	Runtime = "runtime"
 	// DNS is which resolvers this machine uses and whether each one answers for the platform's own name and for a public one.
 	DNS = "dns"
@@ -107,6 +110,12 @@ type RuntimeFacts struct {
 	FileSecrets bool `json:"fileSecrets,omitempty"`
 	// FileSecretsDir is that directory, sent only with FileSecrets.
 	FileSecretsDir string `json:"fileSecretsDir,omitempty"`
+	// VolumeDisks is the persistent volume images on this node (volumeDisks: at most MaxVolumeDisks, in name order), so the platform can
+	// find images no record names (nuit-cloud/nuit-cloud#225). Left out when not read or when the volumes directory cannot be listed;
+	// an empty list is a node with none.
+	VolumeDisks *[]VolumeDisk `json:"volumeDisks,omitempty"`
+	// VolumeDisksCapped says there were more than MaxVolumeDisks and only the first were listed.
+	VolumeDisksCapped bool `json:"volumeDisksCapped,omitempty"`
 }
 
 // DNSAnswer is one resolver's answer for one name: whether it returned an address.
@@ -167,6 +176,8 @@ type Collector struct {
 	// RuntimeKubeletDir returns the kubelet dir the runtime's running containerd has (its OCI_SAAS_KUBELET_DIR), and only when that is an
 	// existing directory; "" otherwise. nil means it is not read (file secrets are not reported).
 	RuntimeKubeletDir func(ctx context.Context) string
+	// VolumesRoot is where the runtime keeps persistent volume images (volume.DefaultRoot); "" means they are not listed.
+	VolumesRoot string
 }
 
 func realRun(ctx context.Context, name string, args ...string) (string, error) {
@@ -185,7 +196,7 @@ func Real() Collector {
 	}, ReadFirewallRules: func() (string, error) {
 		b, err := os.ReadFile(FirewallRules)
 		return string(b), err
-	}, ReadIngressState: readIngressState, ListDir: listFiles, RuntimeKubeletDir: realRuntimeKubeletDir}
+	}, ReadIngressState: readIngressState, ListDir: listFiles, RuntimeKubeletDir: realRuntimeKubeletDir, VolumesRoot: volume.DefaultRoot}
 }
 
 // realRuntimeKubeletDir reads the environment of the runtime's running containerd (systemd's main process of containerd-ocisaas): the
@@ -329,6 +340,13 @@ func (c Collector) runtime(ctx context.Context) (any, string, error) {
 	if c.RuntimeKubeletDir != nil && c.RuntimeKubeletDir(ctx) == FileSecretsDir {
 		facts.FileSecrets, facts.FileSecretsDir = true, FileSecretsDir
 		key += "|files=" + FileSecretsDir
+	}
+	// only a machine with the runtime gets here (leftovers answered), so a pool node's volumes are listed and no other machine's
+	if c.VolumesRoot != "" {
+		if disks, capped, ok := volumeDisks(c.VolumesRoot); ok {
+			facts.VolumeDisks, facts.VolumeDisksCapped = &disks, capped
+			key += volumeDisksKey(disks, capped)
+		}
 	}
 	sum := sha256.Sum256([]byte(key))
 	version := "r" + hex.EncodeToString(sum[:])[:12]
