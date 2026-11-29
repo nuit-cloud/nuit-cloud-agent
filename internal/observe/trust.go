@@ -6,12 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
 )
 
 // The node's oci-saas trust (nuit-cloud/nuit-cloud#8, nuit-cloud/oci-saas#222): what the runtime's own guest-artifacts says about the keys
@@ -34,8 +34,6 @@ const (
 	trustTimeout = 10 * time.Second
 	// maxTrustError bounds each error message.
 	maxTrustError = 300
-	// maxTrustStderr bounds what is kept of a command's stderr (its tail).
-	maxTrustStderr = 4 << 10
 )
 
 // TrustEnv is the whole environment guest-artifacts gets.
@@ -57,41 +55,55 @@ type TrustErrors struct {
 	Policy    string `json:"policy,omitempty"`
 }
 
-// TrustExec runs a program with exactly env and no shell; stdout is kept up to max+1 bytes, stderr's tail up to maxTrustStderr. A
-// non-zero exit is exit with a nil error; err is for a program that could not be run or was stopped.
-type TrustExec func(ctx context.Context, env []string, max int, name string, args ...string) (stdout, stderr []byte, exit int, err error)
-
 // trustArgs is the fixed argv of one status read.
 func trustArgs(keys, cert, sig string) []string {
 	return []string{"trust", "status", "--keys", keys, "--cert", cert, "--cert-sig", sig, "--json"}
 }
 
-// trust reads both status documents, or returns nil on a machine without guest-artifacts (or when it is not looked at).
-func (c Collector) trust(ctx context.Context) *TrustFacts {
+// TrustSpecs are the two fixed status reads (artifacts, then policy), exactly as the observation and runtime-diagnose run them.
+func TrustSpecs() []cmdrec.Spec {
+	spec := func(keys, cert, sig string) cmdrec.Spec {
+		return cmdrec.Spec{Argv: append([]string{GuestArtifactsBinary}, trustArgs(keys, cert, sig)...), Env: TrustEnv, Dir: "/", Timeout: trustTimeout, MaxStdout: MaxTrustJSON}
+	}
+	return []cmdrec.Spec{spec(TrustArtifactsKeys, TrustArtifactsCert, TrustArtifactsCertSig), spec(TrustPolicyKeys, TrustPolicyCert, TrustPolicyCertSig)}
+}
+
+// trust reads both status documents, or returns nil on a machine without guest-artifacts (or when it is not looked at); with the records
+// of the two reads.
+func (c Collector) trust(ctx context.Context) (*TrustFacts, []cmdrec.Record) {
 	if c.TrustExec == nil || c.FileExists == nil || !c.FileExists(GuestArtifactsBinary) {
-		return nil
+		return nil, nil
 	}
-	now := time.Now
-	if c.Now != nil {
-		now = c.Now
-	}
-	facts := &TrustFacts{ObservedAt: now().Unix()}
+	facts := &TrustFacts{ObservedAt: c.now().Unix()}
 	errs := TrustErrors{}
-	facts.Artifacts, errs.Artifacts = c.trustStatus(ctx, TrustArtifactsKeys, TrustArtifactsCert, TrustArtifactsCertSig)
-	facts.Policy, errs.Policy = c.trustStatus(ctx, TrustPolicyKeys, TrustPolicyCert, TrustPolicyCertSig)
+	specs := TrustSpecs()
+	var recs []cmdrec.Record
+	var rec cmdrec.Record
+	facts.Artifacts, errs.Artifacts, rec = c.trustStatus(ctx, specs[0])
+	recs = append(recs, rec)
+	facts.Policy, errs.Policy, rec = c.trustStatus(ctx, specs[1])
+	recs = append(recs, rec)
 	if errs != (TrustErrors{}) {
 		facts.Errors = &errs
 	}
-	return facts
+	return facts, recs
 }
 
-// trustStatus runs one read: its JSON object, or a short message saying why there is none.
-func (c Collector) trustStatus(ctx context.Context, keys, cert, sig string) (json.RawMessage, string) {
+// trustStatus runs one read: its JSON object, or a short message saying why there is none; and its record.
+func (c Collector) trustStatus(ctx context.Context, spec cmdrec.Spec) (json.RawMessage, string, cmdrec.Record) {
 	ctx, cancel := context.WithTimeout(ctx, trustTimeout)
 	defer cancel()
-	stdout, stderr, exit, err := c.TrustExec(ctx, TrustEnv, MaxTrustJSON, GuestArtifactsBinary, trustArgs(keys, cert, sig)...)
-	if err != nil {
-		return nil, capMessage("could not run guest-artifacts: " + err.Error())
+	o := c.TrustExec(ctx, spec)
+	rec := cmdrec.Build(spec.Argv, o)
+	doc, msg := TrustDocument(o)
+	return doc, msg, rec
+}
+
+// TrustDocument is one status read's JSON object (compacted), or a short message saying why there is none.
+func TrustDocument(o cmdrec.Output) (json.RawMessage, string) {
+	stdout, stderr, exit := o.Stdout, o.Stderr, o.Exit
+	if o.Err != nil && exit < 0 {
+		return nil, capMessage("could not run guest-artifacts: " + o.Err.Error())
 	}
 	if exit != 0 {
 		msg := fmt.Sprintf("guest-artifacts exited %d", exit)
@@ -100,7 +112,7 @@ func (c Collector) trustStatus(ctx context.Context, keys, cert, sig string) (jso
 		}
 		return nil, capMessage(msg)
 	}
-	if len(stdout) > MaxTrustJSON {
+	if len(stdout) > MaxTrustJSON || o.StdoutBytes > MaxTrustJSON {
 		return nil, fmt.Sprintf("guest-artifacts printed more than %d bytes", MaxTrustJSON)
 	}
 	trimmed := bytes.TrimSpace(stdout)
@@ -153,57 +165,6 @@ func capMessage(s string) string {
 		s = strings.ToValidUTF8(s[:maxTrustError], "")
 	}
 	return s
-}
-
-// headBuffer keeps the first limit bytes written to it and drops the rest; tailBuffer keeps the last limit bytes. Neither embeds
-// bytes.Buffer: its ReadFrom would be promoted, and os/exec's copy would use it and bypass the limit.
-type headBuffer struct {
-	buf   []byte
-	limit int
-}
-
-func (b *headBuffer) Write(p []byte) (int, error) {
-	keep := p
-	if room := b.limit - len(b.buf); len(keep) > room {
-		keep = keep[:max(room, 0)]
-	}
-	b.buf = append(b.buf, keep...)
-	return len(p), nil
-}
-
-type tailBuffer struct {
-	buf   []byte
-	limit int
-}
-
-func (b *tailBuffer) Write(p []byte) (int, error) {
-	b.buf = append(b.buf, p...)
-	if len(b.buf) > b.limit {
-		b.buf = append([]byte(nil), b.buf[len(b.buf)-b.limit:]...)
-	}
-	return len(p), nil
-}
-
-// realTrustExec runs the program as the agent's child with exactly env, from /.
-func realTrustExec(ctx context.Context, env []string, max int, name string, args ...string) ([]byte, []byte, int, error) {
-	out := &headBuffer{limit: max + 1}
-	errOut := &tailBuffer{limit: maxTrustStderr}
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = env
-	cmd.Dir = "/"
-	cmd.Stdout, cmd.Stderr = out, errOut
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return nil, nil, 0, fmt.Errorf("stopped after %s", trustTimeout)
-	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return out.buf, errOut.buf, ee.ExitCode(), nil
-	}
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	return out.buf, errOut.buf, 0, nil
 }
 
 func fileExists(path string) bool {

@@ -17,13 +17,13 @@ import (
 	"math"
 	"net"
 	"os"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/volume"
 )
 
@@ -123,7 +123,20 @@ type RuntimeFacts struct {
 	// Trust is what guest-artifacts says about the node's artifact and policy keys and certificates (nuit-cloud/nuit-cloud#8); left out
 	// on a machine without guest-artifacts.
 	Trust *TrustFacts `json:"trust,omitempty"`
+	// LeftoversRaw is the whole JSON object `leftovers` printed, as it printed it (compacted), so what the runtime says beyond the list (its
+	// `complete` and `errors`) reaches the platform (nuit-cloud/oci-saas#223). Left out when it printed no JSON object or more than
+	// MaxLeftoversJSON bytes (its record's stdoutBytes says how much).
+	LeftoversRaw json.RawMessage `json:"leftoversRaw,omitempty"`
+	// Commands records each command this observation ran (leftovers, then the two trust reads): argv, exit, duration, whether it timed
+	// out, how much it printed and the end of its stderr, so a command that fails or hangs is never silent.
+	Commands []cmdrec.Record `json:"commands,omitempty"`
 }
+
+// MaxLeftoversJSON bounds leftoversRaw; a larger document is left out (the supervisor list is still read from it).
+const MaxLeftoversJSON = 32 << 10
+
+// leftoversTimeout bounds `oci-saas leftovers` (its own scan of /proc stops after 20 s and still answers).
+const leftoversTimeout = 30 * time.Second
 
 // MarshalJSON leaves leftoverSupervisors out when leftovers could not be read (an unknown list is not an empty one), and sends an empty
 // list, not null, when there are none.
@@ -203,8 +216,8 @@ type Collector struct {
 	RuntimeKubeletDir func(ctx context.Context) string
 	// VolumesRoot is where the runtime keeps persistent volume images (volume.DefaultRoot); "" means they are not listed.
 	VolumesRoot string
-	// TrustExec runs guest-artifacts for the runtime observation's trust; nil means trust is not read.
-	TrustExec TrustExec
+	// TrustExec runs guest-artifacts for the runtime observation's trust (cmdrec.Run); nil means trust is not read.
+	TrustExec cmdrec.Exec
 	// FileExists says whether a regular file is there (GuestArtifactsBinary decides whether trust is read).
 	FileExists func(path string) bool
 	// Now is the time trust is observed at; nil is time.Now.
@@ -212,11 +225,12 @@ type Collector struct {
 }
 
 // RunError is a command that failed: its exit code (-1 when it did not exit on its own or could not be started), the tail of its stderr
-// (at most maxRunStderr bytes) and the underlying error.
+// (at most maxRunStderr bytes), whether it was stopped at its time limit and the underlying error.
 type RunError struct {
-	Exit   int
-	Stderr string
-	Err    error
+	Exit     int
+	Stderr   string
+	TimedOut bool
+	Err      error
 }
 
 func (e *RunError) Error() string { return e.Err.Error() }
@@ -225,20 +239,20 @@ func (e *RunError) Unwrap() error { return e.Err }
 // maxRunStderr bounds what is kept of a command's stderr (its tail).
 const maxRunStderr = 4 << 10
 
+// maxRunStdout bounds what realRun keeps of a command's stdout.
+const maxRunStdout = 4 << 20
+
+// realRun runs a command with cmdrec.Run (no shell, the agent's environment).
 func realRun(ctx context.Context, name string, args ...string) (string, error) {
-	var out bytes.Buffer
-	errOut := &tailBuffer{limit: maxRunStderr}
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdout, cmd.Stderr = &out, errOut
-	if err := cmd.Run(); err != nil {
-		exit := -1
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() >= 0 {
-			exit = ee.ExitCode()
-		}
-		return out.String(), &RunError{Exit: exit, Stderr: string(errOut.buf), Err: err}
+	o := cmdrec.Run(ctx, cmdrec.Spec{Argv: append([]string{name}, args...), MaxStdout: maxRunStdout})
+	out := o.Stdout
+	if len(out) > maxRunStdout {
+		out = out[:maxRunStdout]
 	}
-	return out.String(), nil
+	if o.Err != nil {
+		return string(out), &RunError{Exit: o.Exit, Stderr: string(o.Stderr), TimedOut: o.TimedOut, Err: o.Err}
+	}
+	return string(out), nil
 }
 
 // Real is a Collector on this machine.
@@ -250,7 +264,7 @@ func Real() Collector {
 		b, err := os.ReadFile(FirewallRules)
 		return string(b), err
 	}, ReadIngressState: readIngressState, ListDir: listFiles, RuntimeKubeletDir: realRuntimeKubeletDir, VolumesRoot: volume.DefaultRoot,
-		TrustExec: realTrustExec, FileExists: fileExists}
+		TrustExec: cmdrec.Run, FileExists: fileExists}
 }
 
 // realRuntimeKubeletDir reads the environment of the runtime's running containerd (systemd's main process of containerd-ocisaas): the
@@ -359,7 +373,7 @@ func (c Collector) Collect(ctx context.Context, kind string) (any, string, error
 // reporting none. A machine with it whose `leftovers` fails or prints something else still reports, with leftoversError saying why and no
 // list, and the facts that do not depend on leftovers.
 func (c Collector) runtime(ctx context.Context) (any, string, error) {
-	pids, leftoversErr := c.leftovers(ctx)
+	pids, leftoversErr, raw, leftoversRec := c.leftovers(ctx)
 	if leftoversErr != "" && (c.FileExists == nil || !c.FileExists(RuntimeBinary)) {
 		return nil, "", nil
 	}
@@ -377,7 +391,8 @@ func (c Collector) runtime(ctx context.Context) (any, string, error) {
 			bundle = strings.TrimSpace(text)
 		}
 	}
-	facts := RuntimeFacts{LeftoverSupervisors: pids, LeftoversError: leftoversErr, BundleSHA256: bundle}
+	facts := RuntimeFacts{LeftoverSupervisors: pids, LeftoversError: leftoversErr, BundleSHA256: bundle, LeftoversRaw: raw,
+		Commands: []cmdrec.Record{leftoversRec}}
 	key := leftoversKey + "|" + bundle
 	// only the exact directory the profile makes counts: any other value (a kubelet's, or one set by hand) is not where the platform writes
 	if c.RuntimeKubeletDir != nil && c.RuntimeKubeletDir(ctx) == FileSecretsDir {
@@ -392,28 +407,54 @@ func (c Collector) runtime(ctx context.Context) (any, string, error) {
 		}
 	}
 	// only a machine with the runtime gets here, and of those only one with guest-artifacts reports its trust
-	if trust := c.trust(ctx); trust != nil {
+	if trust, recs := c.trust(ctx); trust != nil {
 		facts.Trust = trust
+		facts.Commands = append(facts.Commands, recs...)
 		key += trust.key()
+	}
+	// what leftovers printed in full, and how each command ended (not when or for how long), so an unchanged result is not resent
+	key += "|raw=" + string(raw)
+	for _, r := range facts.Commands {
+		key += "|cmd=" + r.Key()
 	}
 	sum := sha256.Sum256([]byte(key))
 	version := "r" + hex.EncodeToString(sum[:])[:12]
 	return facts, version, nil
 }
 
-// leftovers runs the runtime's `leftovers`: the supervisor pids (sorted, at most 16), or a short message saying why they could not be read.
-func (c Collector) leftovers(ctx context.Context) ([]int, string) {
-	out, err := c.Run(ctx, RuntimeBinary, "--root", RuntimeRoot, "leftovers")
+// LeftoversArgv is the fixed command the runtime observation (and runtime-diagnose) asks the runtime's leftovers with.
+var LeftoversArgv = []string{RuntimeBinary, "--root", RuntimeRoot, "leftovers"}
+
+// leftovers runs the runtime's `leftovers`: the supervisor pids (sorted, at most 16), or a short message saying why they could not be read;
+// the JSON object it printed (compacted, at most MaxLeftoversJSON bytes) when it printed one; and the record of the run.
+func (c Collector) leftovers(ctx context.Context) ([]int, string, json.RawMessage, cmdrec.Record) {
+	ctx, cancel := context.WithTimeout(ctx, leftoversTimeout)
+	defer cancel()
+	start := c.now()
+	out, err := c.Run(ctx, LeftoversArgv[0], LeftoversArgv[1:]...)
+	o := cmdrec.Output{Stdout: []byte(out), Duration: c.now().Sub(start)}
+	var re *RunError
+	switch {
+	case err == nil:
+	case errors.As(err, &re):
+		o.Exit, o.Stderr, o.TimedOut = re.Exit, []byte(re.Stderr), re.TimedOut
+	default:
+		o.Exit = -1
+	}
+	if err != nil && ctx.Err() != nil {
+		o.TimedOut, o.Exit = true, -1
+	}
+	rec := cmdrec.Build(LeftoversArgv, o)
+	raw := jsonObject([]byte(out), MaxLeftoversJSON)
 	if err != nil {
-		var re *RunError
-		if errors.As(err, &re) && re.Exit >= 0 {
+		if re != nil && re.Exit >= 0 {
 			msg := "exit " + strconv.Itoa(re.Exit)
 			if line := lastLine([]byte(re.Stderr)); line != "" {
 				msg += ": " + line
 			}
-			return nil, capMessage(msg)
+			return nil, capMessage(msg), raw, rec
 		}
-		return nil, capMessage("could not run: " + err.Error())
+		return nil, capMessage("could not run: " + err.Error()), raw, rec
 	}
 	var parsed struct {
 		Leftovers *[]struct {
@@ -425,7 +466,7 @@ func (c Collector) leftovers(ctx context.Context) ([]int, string) {
 		if len(first) > 200 {
 			first = strings.ToValidUTF8(first[:200], "")
 		}
-		return nil, capMessage("output was not the expected JSON: " + first)
+		return nil, capMessage("output was not the expected JSON: " + first), raw, rec
 	}
 	pids := []int{}
 	for _, l := range *parsed.Leftovers {
@@ -435,7 +476,30 @@ func (c Collector) leftovers(ctx context.Context) ([]int, string) {
 	if len(pids) > 16 {
 		pids = pids[:16]
 	}
-	return pids, ""
+	return pids, "", raw, rec
+}
+
+// jsonObject is b compacted when it is one JSON object of at most max bytes as printed; nil otherwise.
+func jsonObject(b []byte, max int) json.RawMessage {
+	if len(b) > max {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, trimmed) != nil {
+		return nil
+	}
+	return compact.Bytes()
+}
+
+func (c Collector) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
 }
 
 // taskKeys reads the ids of the keys the agent trusts from its own state: nothing on the machine is asked. An agent that trusts no key

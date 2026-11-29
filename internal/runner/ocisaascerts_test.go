@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ocisaascerts"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/taskverify"
@@ -57,7 +58,7 @@ func certsRunner(t *testing.T, exit int) (Runner, *[]string, string) {
 		return "certificate: expires in 90 days", 0, nil
 	}
 	r := newRunner()
-	r.OCISaaSCertificates = ocisaascerts.Installer{Bundles: stagedBundle{bundle}, WorkDir: filepath.Join(root, "stage"), Record: record, Exec: exec}
+	r.OCISaaSCertificates = ocisaascerts.Installer{Bundles: stagedBundle{bundle}, WorkDir: filepath.Join(root, "stage"), Record: record, Exec: cmdrec.Func(exec)}
 	return r, &calls, hex.EncodeToString(h[:])
 }
 
@@ -84,6 +85,9 @@ func TestOCISaaSCertificatesRunsTheInstallerAndReportsTheTrustStatus(t *testing.
 	res := rep.Result.(*ocisaascerts.Result)
 	if !res.OK || res.Refused || res.Action != "renew-certificates" || res.TrustStatus.Artifacts == "" || res.TrustStatus.Policy == "" {
 		t.Errorf("%+v", res)
+	}
+	if len(res.Commands) != 3 || filepath.Base(res.Commands[0].Argv[0]) != "install.sh" || res.Commands[0].Exit != 0 || filepath.Base(res.Commands[1].Argv[0]) != "guest-artifacts" {
+		t.Errorf("records %+v", res.Commands)
 	}
 	if len(*calls) != 3 || !strings.HasPrefix((*calls)[0], "install.sh --renew-certificates /") || (*calls)[1] != "guest-artifacts trust status" || (*calls)[2] != "guest-artifacts trust status" {
 		t.Errorf("calls %q", *calls)

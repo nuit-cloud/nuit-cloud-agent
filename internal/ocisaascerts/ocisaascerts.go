@@ -30,11 +30,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
 )
@@ -153,9 +154,8 @@ type BundleStager interface {
 	StageBundle(ctx context.Context, p runtimeinstall.Params) (bundle string, cleanup func(), err error)
 }
 
-// Exec runs a program directly (no shell) with exactly env as its environment, and returns its combined output and exit status. err is set
-// only when the program could not be run at all. Injectable so tests run nothing.
-type Exec func(ctx context.Context, env []string, name string, args ...string) (output string, exit int, err error)
+// statusTimeout bounds each trust status read.
+const statusTimeout = 20 * time.Second
 
 // Env is the whole environment the installer and guest-artifacts get: nothing of the agent's (no DESTDIR, which would make install.sh stage
 // instead of install).
@@ -168,7 +168,8 @@ type Installer struct {
 	WorkDir string
 	// Record is the installed-bundle record (default InstalledRecord).
 	Record string
-	Exec   Exec
+	// Exec runs each program (cmdrec.Run when nil); tests pass a stand-in so nothing runs.
+	Exec cmdrec.Exec
 }
 
 // TrustStatus is what `guest-artifacts trust status` says about each keys file and its installed certificate.
@@ -186,6 +187,8 @@ type Result struct {
 	// Refused is true when install.sh exited non-zero: it checks everything first and leaves the node untouched when it refuses.
 	Refused     bool        `json:"refused"`
 	TrustStatus TrustStatus `json:"trustStatus"`
+	// Commands records the installer run and the two trust reads (argv, exit, duration, timedOut, stdoutBytes, stderrTail).
+	Commands []cmdrec.Record `json:"commands"`
 }
 
 // Run does the task. Anything wrong before the installer runs (no installed runtime, a bundle that fails its checks) is an error and nothing
@@ -207,7 +210,7 @@ func (in Installer) Run(ctx context.Context, p Params) (*Result, int, error) {
 	}
 	run := in.Exec
 	if run == nil {
-		run = realExec
+		run = cmdrec.Run
 	}
 	bundle, cleanup, err := in.Bundles.StageBundle(ctx, p.Runtime)
 	if err != nil {
@@ -254,29 +257,55 @@ func (in Installer) Run(ctx context.Context, p Params) (*Result, int, error) {
 	}
 
 	res := &Result{Action: p.Action}
-	out, exit, runErr := run(ctx, Env, filepath.Join(dir, "packaging", "dedicated", "install.sh"), "--"+p.Action, filesDir, "--bin", filepath.Join(dir, "bin"))
+	argv := []string{filepath.Join(dir, "packaging", "dedicated", "install.sh"), "--" + p.Action, filesDir, "--bin", filepath.Join(dir, "bin")}
+	o := run(ctx, cmdrec.Spec{Argv: argv, Env: Env, Dir: "/", MaxStdout: maxCaptured, Combined: true})
+	res.Commands = append(res.Commands, cmdrec.Build(argv, o))
+	out, exit := capOut(o.Stdout), o.Exit
+	started := o.Exit >= 0
 	res.InstallerOutput = profiles.Truncate(out, MaxInstallerOutput)
-	res.Refused = runErr == nil && exit != 0
-	res.OK = runErr == nil && exit == 0
+	res.Refused = started && exit != 0
+	res.OK = started && exit == 0
 	gax := filepath.Join(dir, "bin", "guest-artifacts")
-	res.TrustStatus.Artifacts = status(ctx, run, gax, ArtifactsKeys, ArtifactsCert, ArtifactsCertSig)
-	res.TrustStatus.Policy = status(ctx, run, gax, PolicyKeys, PolicyCert, PolicyCertSig)
-	if runErr != nil {
-		return res, exit, fmt.Errorf("could not run the bundle's installer: %w", runErr)
+	var rec cmdrec.Record
+	res.TrustStatus.Artifacts, rec = status(ctx, run, gax, ArtifactsKeys, ArtifactsCert, ArtifactsCertSig)
+	res.Commands = append(res.Commands, rec)
+	res.TrustStatus.Policy, rec = status(ctx, run, gax, PolicyKeys, PolicyCert, PolicyCertSig)
+	res.Commands = append(res.Commands, rec)
+	if !started {
+		err := o.Err
+		if err == nil {
+			err = errors.New("it did not run")
+		}
+		return res, 0, fmt.Errorf("could not run the bundle's installer: %w", err)
 	}
 	return res, exit, nil
 }
 
+// capOut is what is kept of a program's output: at most maxCaptured bytes.
+func capOut(b []byte) string {
+	if len(b) > maxCaptured {
+		b = b[:maxCaptured]
+	}
+	return string(b)
+}
+
 // status reads one keys file and its installed certificate with the bundle's guest-artifacts.
-func status(ctx context.Context, run Exec, gax, keys, cert, sig string) string {
-	out, exit, err := run(ctx, Env, gax, "trust", "status", "--keys", keys, "--cert", cert, "--cert-sig", sig)
-	if err != nil {
-		return "could not run guest-artifacts: " + err.Error()
+func status(ctx context.Context, run cmdrec.Exec, gax, keys, cert, sig string) (string, cmdrec.Record) {
+	argv := []string{gax, "trust", "status", "--keys", keys, "--cert", cert, "--cert-sig", sig}
+	o := run(ctx, cmdrec.Spec{Argv: argv, Env: Env, Dir: "/", Timeout: statusTimeout, MaxStdout: maxCaptured, Combined: true})
+	rec := cmdrec.Build(argv, o)
+	if o.Exit < 0 {
+		msg := "it did not run"
+		if o.Err != nil {
+			msg = o.Err.Error()
+		}
+		return "could not run guest-artifacts: " + msg, rec
 	}
-	if exit != 0 {
-		out = strings.TrimRight(out, "\n") + fmt.Sprintf("\n(guest-artifacts exited %d)", exit)
+	out := capOut(o.Stdout)
+	if o.Exit != 0 {
+		out = strings.TrimRight(out, "\n") + fmt.Sprintf("\n(guest-artifacts exited %d)", o.Exit)
 	}
-	return profiles.Truncate(out, MaxStatusOutput)
+	return profiles.Truncate(out, MaxStatusOutput), rec
 }
 
 // RootFingerprint is the fingerprint of the root key in a keys file: the SHA-256 of the bytes of the hex key on its first `root <hex>` line,
@@ -434,40 +463,4 @@ func writeNew(path string, b []byte, mode os.FileMode) error {
 		return err
 	}
 	return f.Close()
-}
-
-// capped keeps the first maxCaptured bytes written to it and drops the rest. It must not embed bytes.Buffer: that would promote its
-// ReadFrom, which os/exec's copy uses in place of Write, and the cap would never apply.
-type capped struct{ buf []byte }
-
-func (c *capped) Write(p []byte) (int, error) {
-	keep := p
-	if room := maxCaptured - len(c.buf); len(keep) > room {
-		keep = keep[:max(room, 0)]
-	}
-	c.buf = append(c.buf, keep...)
-	return len(p), nil
-}
-
-func (c *capped) String() string { return string(c.buf) }
-
-// realExec runs the program as the agent's child (root), with exactly env.
-func realExec(ctx context.Context, env []string, name string, args ...string) (string, int, error) {
-	var out capped
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = env
-	cmd.Dir = "/"
-	cmd.Stdout, cmd.Stderr = &out, &out
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return out.String(), 0, fmt.Errorf("stopped at the task's time limit: %w", ctx.Err())
-	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return out.String(), ee.ExitCode(), nil
-	}
-	if err != nil {
-		return out.String(), 0, err
-	}
-	return out.String(), 0, nil
 }

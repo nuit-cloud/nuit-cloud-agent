@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
 )
 
 // What oci-saas v0.1.3's `guest-artifacts trust status --json` prints (crates/guest-artifacts/src/main.rs, trust_status), for a node whose
@@ -60,15 +62,21 @@ func trustNode(answers map[string]trustAnswer, calls *[]trustCall) Collector {
 	c := poolNode("")
 	c.FileExists = func(path string) bool { return path == GuestArtifactsBinary }
 	c.Now = func() time.Time { return time.Unix(1764374401, 0) }
-	c.TrustExec = func(ctx context.Context, env []string, max int, name string, args ...string) ([]byte, []byte, int, error) {
-		if _, ok := ctx.Deadline(); !ok {
-			return nil, nil, 0, errors.New("no time limit")
+	c.TrustExec = func(ctx context.Context, s cmdrec.Spec) cmdrec.Output {
+		if _, ok := ctx.Deadline(); !ok || s.Timeout == 0 || s.Dir != "/" {
+			return cmdrec.Output{Exit: -1, Err: errors.New("no time limit or not from /")}
 		}
 		if calls != nil {
-			*calls = append(*calls, trustCall{env, max, name, args})
+			*calls = append(*calls, trustCall{s.Env, s.MaxStdout, s.Argv[0], s.Argv[1:]})
 		}
-		a := answers[args[3]]
-		return []byte(a.stdout), []byte(a.stderr), a.exit, a.err
+		a := answers[s.Argv[4]]
+		o := cmdrec.Output{Stdout: []byte(a.stdout), Stderr: []byte(a.stderr), Exit: a.exit, Err: a.err}
+		if a.err != nil {
+			o.Exit = -1
+		} else if a.exit != 0 {
+			o.Err = errors.New("exit status")
+		}
+		return o
 	}
 	return c
 }
@@ -219,18 +227,5 @@ func TestTheRuntimeVersionMovesWithTheTrustNotWithTheTime(t *testing.T) {
 	noTrust := poolNode("")
 	if _, v, _ := runtimeFacts(t, noTrust); v == v0 {
 		t.Error("version did not move without trust")
-	}
-}
-
-// The real runner keeps at most max+1 bytes of stdout (enough to tell too much), stderr's tail, the exit code, and stops at the time limit.
-func TestTheRealTrustRunnerBoundsWhatItKeeps(t *testing.T) {
-	out, errOut, exit, err := realTrustExec(context.Background(), TrustEnv, 10, "/bin/sh", "-c", "printf '%050d' 0; echo first >&2; echo last >&2; exit 3")
-	if err != nil || exit != 3 || len(out) != 11 || lastLine(errOut) != "last" {
-		t.Errorf("got %q %q %d %v", out, errOut, exit, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	if _, _, _, err := realTrustExec(ctx, TrustEnv, 10, "/bin/sh", "-c", "sleep 5"); err == nil {
-		t.Error("a command past its time limit was not stopped")
 	}
 }

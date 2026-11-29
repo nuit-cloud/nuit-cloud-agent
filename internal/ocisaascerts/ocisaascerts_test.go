@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
 )
 
@@ -160,7 +161,7 @@ func setup(t *testing.T, bundle []byte) (Installer, *fakeExec, *fakeStager, stri
 	work := filepath.Join(root, "stage")
 	fe := &fakeExec{status: "keys (x):"}
 	fs := &fakeStager{bundle: bundle}
-	return Installer{Bundles: fs, WorkDir: work, Record: record, Exec: fe.run}, fe, fs, work
+	return Installer{Bundles: fs, WorkDir: work, Record: record, Exec: cmdrec.Func(fe.run)}, fe, fs, work
 }
 
 func TestParseAcceptsExactlyEachActionsFiles(t *testing.T) {
@@ -295,6 +296,9 @@ func TestARefusalIsReportedWithTheTrustStatusStillRead(t *testing.T) {
 	if len(fe.calls) != 3 || res.TrustStatus.Artifacts == "" || res.TrustStatus.Policy == "" {
 		t.Errorf("the trust status was not read after the refusal: %+v", fe.calls)
 	}
+	if len(res.Commands) != 3 || res.Commands[0].Exit != 1 || res.Commands[0].StdoutBytes == 0 || res.Commands[1].Exit != 0 || res.Commands[2].Argv[4] != PolicyKeys {
+		t.Errorf("records: %+v", res.Commands)
+	}
 	if ents, _ := os.ReadDir(work); len(ents) != 0 {
 		t.Errorf("the work directory was left behind: %v", ents)
 	}
@@ -307,6 +311,9 @@ func TestAnInstallerThatCannotStartStillReadsTheTrustStatus(t *testing.T) {
 	res, _, err := in.Run(context.Background(), p)
 	if err == nil || res == nil || res.OK || res.Refused || len(fe.calls) != 3 {
 		t.Fatalf("%+v %v %+v", res, err, fe.calls)
+	}
+	if len(res.Commands) != 3 || res.Commands[0].Exit != -1 {
+		t.Errorf("records: %+v", res.Commands)
 	}
 }
 
@@ -408,13 +415,13 @@ func TestRootFingerprintIsTheSHA256OfTheRootKeysBytes(t *testing.T) {
 	}
 }
 
-// What the real runner keeps of a program's output is capped, however much the program prints, and the program still runs to its end.
+// The real runner keeps at most maxCaptured bytes of a program's output, however much it prints, and records how much there was.
 func TestTheRealRunnerCapsWhatItKeepsOfTheOutput(t *testing.T) {
-	out, exit, err := realExec(context.Background(), Env, "/bin/sh", "-c", "head -c 1500000 /dev/zero | tr '\\0' x; echo tail >&2; exit 4")
-	if err != nil || exit != 4 {
-		t.Fatalf("exit %d, err %v", exit, err)
+	o := cmdrec.Run(context.Background(), cmdrec.Spec{Argv: []string{"/bin/sh", "-c", "head -c 1500000 /dev/zero | tr '\\0' x; echo tail >&2; exit 4"}, Env: Env, MaxStdout: maxCaptured, Combined: true})
+	if o.Exit != 4 || o.StdoutBytes != 1500005 {
+		t.Fatalf("%d %d %v", o.Exit, o.StdoutBytes, o.Err)
 	}
-	if len(out) != maxCaptured {
+	if out := capOut(o.Stdout); len(out) != maxCaptured {
 		t.Errorf("kept %d bytes, want %d", len(out), maxCaptured)
 	}
 }

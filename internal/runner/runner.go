@@ -28,6 +28,7 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ocisaascerts"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/rootconsole"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimediag"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/servicelog"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/sshconfirm"
@@ -105,6 +106,9 @@ type Runner struct {
 	// OCISaaSCertificates puts renewed signing certificates or a root rotation's keys files in place on a Nuit Container Service node with the
 	// pinned bundle's own installer (oci-saas-certificates): it needs the bundle stager and a work directory; tests give it fakes.
 	OCISaaSCertificates ocisaascerts.Installer
+	// RuntimeDiag reads a Nuit Container Service node's runtime (runtime-diagnose) and stops one sandbox that will not stop
+	// (runtime-force-stop): its zero value works on the real machine; tests give it a stand-in runner, a scratch /proc and a fake clock.
+	RuntimeDiag runtimediag.Diagnoser
 	// Restart is set when a task has changed the agent itself (an update), so the loop restarts it after reporting.
 	Restart *atomic.Bool
 	Now     func() time.Time
@@ -115,7 +119,7 @@ func (r Runner) RestartRequested() bool { return r.Restart != nil && r.Restart.L
 
 // Names is the catalog: what this agent can do.
 func (r Runner) Names() []string {
-	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", "ssh-key-remove", ocisaascerts.Name}
+	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", "ssh-key-remove", ocisaascerts.Name, runtimediag.DiagnoseName, runtimediag.ForceStopName}
 }
 
 // Run performs one task, bounded by its timeout, and says how it went. It never panics the agent: a task that blows up is a
@@ -178,6 +182,10 @@ func (r Runner) Run(ctx context.Context, task *taskverify.Task) (report client.R
 		return r.sshKeyRemove(ctx, task)
 	case ocisaascerts.Name:
 		return r.ociSaaSCertificates(ctx, task)
+	case runtimediag.DiagnoseName:
+		return r.runtimeDiagnose(ctx, task)
+	case runtimediag.ForceStopName:
+		return r.runtimeForceStop(ctx, task)
 	}
 	return client.Report{Status: "failed", ExitCode: &one, Output: "unknown task " + task.Name}
 }
@@ -1162,6 +1170,58 @@ func (r Runner) ociSaaSCertificates(ctx context.Context, task *taskverify.Task) 
 		return client.Report{Status: "failed", ExitCode: &exit, Output: out, Result: res}
 	}
 	return client.Report{Status: "done", ExitCode: &zero, Output: fmt.Sprintf("the bundle's installer took the files (--%s)", p.Action), Result: res}
+}
+
+// runtimeDiagnose reads the node's runtime and, for one pod, that pod (runtimediag.Diagnose): fixed commands only, the pod checked again
+// here. A command that fails is recorded in its section, not a failure of the task; the task fails only when the params are bad, the pod is
+// not exactly one sandbox, or nothing could run.
+func (r Runner) runtimeDiagnose(ctx context.Context, task *taskverify.Task) client.Report {
+	one, zero := 1, 0
+	p, err := runtimediag.ParseDiagnose(task.Params)
+	if err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error(), Result: &runtimediag.DiagnoseResult{Error: err.Error(), Sections: []runtimediag.Section{}}}
+	}
+	res := r.RuntimeDiag.Diagnose(ctx, p)
+	failing := 0
+	for _, s := range res.Sections {
+		if s.Record.Exit != 0 {
+			failing++
+		}
+	}
+	summary := fmt.Sprintf("ran %d commands, %d of them did not exit 0", len(res.Sections), failing)
+	if res.SandboxID != "" {
+		summary += "; sandbox " + res.SandboxID
+	}
+	if !res.OK {
+		return client.Report{Status: "failed", ExitCode: &one, Output: res.Error + " (" + summary + ")", Result: res}
+	}
+	return client.Report{Status: "done", ExitCode: &zero, Output: summary, Result: res}
+}
+
+// runtimeForceStop stops one sandbox that will not stop (runtimediag.ForceStop): the reading first, then exactly its supervisor and shim,
+// then crictl stopp. The sandbox id is checked again here; nothing else is taken.
+func (r Runner) runtimeForceStop(ctx context.Context, task *taskverify.Task) client.Report {
+	one, zero := 1, 0
+	p, err := runtimediag.ParseForceStop(task.Params)
+	if err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+	}
+	res := r.RuntimeDiag.ForceStop(ctx, p)
+	var parts []string
+	for _, s := range res.Signals {
+		parts = append(parts, s.Role+": "+s.Outcome)
+	}
+	summary := strings.Join(parts, ", ")
+	if res.Stopp != nil {
+		summary += fmt.Sprintf("; crictl stopp exited %d", res.Stopp.Exit)
+	}
+	if res.After != nil {
+		summary += "; sandbox " + res.After.State
+	}
+	if !res.OK {
+		return client.Report{Status: "failed", ExitCode: &one, Output: strings.TrimPrefix(res.Error+" ("+summary+")", " "), Result: res}
+	}
+	return client.Report{Status: "done", ExitCode: &zero, Output: summary, Result: res}
 }
 
 func lastLine(s string) string {
