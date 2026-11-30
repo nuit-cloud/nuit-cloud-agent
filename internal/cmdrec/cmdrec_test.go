@@ -97,3 +97,21 @@ func TestALineFilterKeepsTheLastMatchingLines(t *testing.T) {
 		t.Errorf("%q", o.Stdout)
 	}
 }
+
+// Stdin is handed to the program; KillGroup stops what the program started too, so nothing outlives its time limit.
+func TestStdinIsHandedOverAndKillGroupStopsChildren(t *testing.T) {
+	o := Run(context.Background(), Spec{Argv: []string{"/bin/cat"}, Stdin: []byte(`{"a":1}`)})
+	if o.Exit != 0 || string(o.Stdout) != `{"a":1}` {
+		t.Fatalf("%+v", o)
+	}
+	o = Run(context.Background(), Spec{Argv: []string{"/bin/cat"}})
+	if o.Exit != 0 || len(o.Stdout) != 0 {
+		t.Fatalf("no stdin: %+v", o)
+	}
+	start := time.Now()
+	// The child keeps stdout open; without the group it would hold the pipe until WaitDelay and keep running after.
+	o = Run(context.Background(), Spec{Argv: []string{"/bin/sh", "-c", "sleep 30 & sleep 30"}, Timeout: 200 * time.Millisecond, KillGroup: true})
+	if !o.TimedOut || o.Exit != -1 || time.Since(start) > waitDelay {
+		t.Fatalf("%+v after %v", o, time.Since(start))
+	}
+}

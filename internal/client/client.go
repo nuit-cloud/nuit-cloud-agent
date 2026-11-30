@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/taskverify"
 )
 
@@ -187,6 +188,52 @@ type CheckInResponse struct {
 	// ServerTime is the platform's time as it answered (RFC 3339): what a task's expiry is judged against, so a machine whose own clock is wrong still runs
 	// the tasks it is sent.
 	ServerTime string `json:"serverTime,omitempty"`
+	// Trust is the newest machine-task trust file, in its envelope (ADR 0007): the signers this machine trusts, their scopes, and the definitions
+	// the platform owner allowed. Absent means unchanged; the agent keeps the newest valid one it has been sent.
+	Trust json.RawMessage `json:"trust,omitempty"`
+	// MachineTaskRuns are signed runs of task definitions waiting for this machine.
+	MachineTaskRuns []MachineTaskRun `json:"machineTaskRuns,omitempty"`
+}
+
+// MachineTaskRun is one run of a task definition, as the platform delivers it: the capability's signed run, and the definition's signature
+// (`<digest>.sig`, made by the capability's release key). Both are kept as received and checked by internal/machinetaskrun; nothing in them is
+// trusted before that.
+type MachineTaskRun struct {
+	RunEnvelope         json.RawMessage `json:"runEnvelope"`
+	DefinitionSignature json.RawMessage `json:"definitionSignature"`
+}
+
+// RunReport is what the agent says about a run of a task definition: refused (with the shared refusal code), failed before anything ran
+// (Error), or run (Exit, Output, Record).
+type RunReport struct {
+	// RunID names the run as the platform delivered it: sha256 of its envelope's payload, exactly the text received. Set whenever the envelope
+	// has a payload string, so even a run whose signature does not verify can be matched to its delivery.
+	RunID string `json:"runId,omitempty"`
+	// Nonce and Definition are set only once the run's signature has verified (and it is for this machine).
+	Nonce      string         `json:"nonce,omitempty"`
+	Definition *RunDefinition `json:"definition,omitempty"`
+	// OK is true only when the program ran and exited 0 within its time limit.
+	OK      bool        `json:"ok"`
+	Refused *RunRefusal `json:"refused,omitempty"`
+	// Error says why an accepted run did not run (its definition could not be fetched, its nonce could not be recorded). Its nonce was not
+	// used, so the same run may be delivered again until it expires.
+	Error           string         `json:"error,omitempty"`
+	Exit            *int           `json:"exit,omitempty"`
+	Output          string         `json:"output,omitempty"`
+	OutputTruncated bool           `json:"outputTruncated,omitempty"`
+	Record          *cmdrec.Record `json:"record,omitempty"`
+}
+
+// RunDefinition names a run's definition.
+type RunDefinition struct {
+	Name   string `json:"name"`
+	Digest string `json:"digest"`
+}
+
+// RunRefusal is why the agent refused a run: a code from the shared list (machinetasks.Refusals) or one of the agent's own, and a reason for people.
+type RunRefusal struct {
+	Code   string `json:"code"`
+	Reason string `json:"reason"`
 }
 
 // Report is what the agent says about a task.
@@ -354,6 +401,19 @@ func (c *Client) CheckIn(ctx context.Context) (*CheckInResponse, error) {
 // agent has nothing more to do about that task.
 func (c *Client) ReportTask(ctx context.Context, taskID string, report Report) error {
 	err := c.do(ctx, "/api/agent/tasks/"+url.PathEscape(taskID)+"/result", report, true, nil)
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == http.StatusConflict {
+		return nil
+	}
+	return err
+}
+
+// MachineTaskRunResultPath is where the result of a run of a task definition is sent.
+const MachineTaskRunResultPath = "/api/agent/v1/machine-task-runs/result"
+
+// ReportMachineTaskRun tells the platform how a run of a task definition ended. A 409 (the platform already has its result) is not an error.
+func (c *Client) ReportMachineTaskRun(ctx context.Context, report RunReport) error {
+	err := c.PostJSON(ctx, MachineTaskRunResultPath, report, 0, nil)
 	var se *StatusError
 	if errors.As(err, &se) && se.Status == http.StatusConflict {
 		return nil

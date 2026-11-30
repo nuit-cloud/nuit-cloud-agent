@@ -1,0 +1,45 @@
+{
+  "description": "Test keys only, never used anywhere else. seed: the 32-byte Ed25519 seed (sha256 of \"nuit-cloud machine-tasks test key: <name>\"), base64url; publicKey: the raw 32-byte key, base64url; keyId: the first 16 hex characters of the sha256 of the raw key.",
+  "domains": {
+    "definition": "nuit-cloud machine-task definition v1\n",
+    "run": "nuit-cloud machine-task run v1\n",
+    "trust": "nuit-cloud machine-task trust v1\n"
+  },
+  "keys": {
+    "platform": {
+      "seed": "8HO5hMOTyeyBoAOr5G900ZGkfS73Qr2lQRqRcQ-0KkM",
+      "publicKey": "cid52rDRJtRsPlki2YCwhVESsBaw1fprmH-o7MdRrQQ",
+      "keyId": "ac0dca179a7b2dcf"
+    },
+    "platform-next": {
+      "seed": "QG9emHGY6L0IqhljuuAc95CqhgRajiQcx0Gz6ZzouWs",
+      "publicKey": "xQ5B8fTmpH8NAa5lVA_kbuKGBDRVl-CxOQQp_-Mknrw",
+      "keyId": "477178724d31c6ae"
+    },
+    "stranger": {
+      "seed": "HazvxmPd_3PHmk9UOIW_WKH5TRjm7yCUfZMCcHCkUcs",
+      "publicKey": "dzHtLO2cFVFT4okjKA_EJBiwPjzhgdC08Mk45wgaqTI",
+      "keyId": "199f6b1cfefef496"
+    },
+    "container-release": {
+      "seed": "yMSXsab0ZNk2h-Q2SabNuxID5WQhrhgyxmUXwiYoS_0",
+      "publicKey": "4KG4jO_stCCh5kqeANEoDDjdKtdxaQOhjC7QZI9Mrm0",
+      "keyId": "28ba36e6419e880b"
+    },
+    "container-task": {
+      "seed": "SW123HT7abjqURW2fVDgsFE1fD1MeqjaPx2V1rpXdrk",
+      "publicKey": "IEBOuAw0WzOFH1S_oI4hL-LPGWqXApSnCtIZZG4rnCU",
+      "keyId": "149010d7571ca293"
+    },
+    "servers-release": {
+      "seed": "0kFEaeQc762_3QLnqvr5Ssg8mhjHcT1GvPzauQ5744k",
+      "publicKey": "6Vxxl7WEsCePQRn4uoqeUXsgNMzKfBpFumjIgjMPH3c",
+      "keyId": "be946b25de4f170b"
+    },
+    "servers-task": {
+      "seed": "BNh3XOFJzNdZLZFmkOgtvdrNtM1Dt5wo210cDhIndHA",
+      "publicKey": "t65rb3xawfQeCdiIh46V8qC8yIxn3tsDQLkIG4J5jz0",
+      "keyId": "91ac17fa30a09f38"
+    }
+  }
+}

@@ -1,0 +1,752 @@
+{
+  "description": "The params schema subset. schemas: whether each is inside the subset (schemaProblems is empty). values: whether each value validates against the given schema (paramProblems is empty). String lengths count Unicode code points.",
+  "schemas": [
+    {
+      "name": "the diagnose params",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "sandbox": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "description": "the sandbox to report on"
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "verbose": {
+            "type": "boolean"
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "runtime",
+                "network",
+                "disks",
+                "logs"
+              ]
+            },
+            "maxItems": 4
+          }
+        },
+        "required": [
+          "sandbox"
+        ],
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "an empty object",
+      "schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "nested objects and arrays",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "properties": {
+                "b": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "b"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "a string with every keyword",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[a-z]+$",
+            "minLength": 1,
+            "maxLength": 9,
+            "enum": [
+              "ab",
+              "cd"
+            ],
+            "description": "x"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "additionalProperties missing",
+      "schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "ok": false
+    },
+    {
+      "name": "additionalProperties true",
+      "schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+      },
+      "ok": false
+    },
+    {
+      "name": "an unknown keyword (format)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "format": "email"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "type number",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "type null",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "null"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a list of types",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "$ref",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "$ref": "#/x"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "oneOf",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "oneOf": [
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "an array without maxItems",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "an array without items",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "array",
+            "maxItems": 2
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "required naming a missing property",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "b"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "required naming a property twice",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "a",
+          "a"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "an unanchored pattern",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "[a-z]+"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a lookahead",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(?=a)a$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a backreference",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(a)\\1$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "an invalid pattern",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[a-$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "minLength over maxLength",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 2
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a fractional minimum",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "integer",
+            "minimum": 0.5
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "minimum over maximum",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "i": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 2
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "an empty enum",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "enum": []
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a non-string enum",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "enum": [
+              1
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a property name with a hyphen",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a-b": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "nine levels deep",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "object",
+            "properties": {
+              "a": {
+                "type": "object",
+                "properties": {
+                  "a": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "object",
+                        "properties": {
+                          "a": {
+                            "type": "object",
+                            "properties": {
+                              "a": {
+                                "type": "object",
+                                "properties": {
+                                  "a": {
+                                    "type": "object",
+                                    "properties": {
+                                      "a": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "additionalProperties": false
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "eight levels deep",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "object",
+            "properties": {
+              "a": {
+                "type": "object",
+                "properties": {
+                  "a": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "object",
+                        "properties": {
+                          "a": {
+                            "type": "object",
+                            "properties": {
+                              "a": {
+                                "type": "object",
+                                "properties": {
+                                  "a": {
+                                    "type": "string"
+                                  }
+                                },
+                                "additionalProperties": false
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    }
+  ],
+  "values": [
+    {
+      "name": "the sandbox alone",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "web-1"
+      },
+      "ok": true
+    },
+    {
+      "name": "everything",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "web-1",
+        "lines": 1000,
+        "verbose": false,
+        "sections": [
+          "runtime",
+          "logs"
+        ]
+      },
+      "ok": true
+    },
+    {
+      "name": "sandbox missing",
+      "schema": "diagnose",
+      "value": {
+        "lines": 5
+      },
+      "ok": false
+    },
+    {
+      "name": "an extra property",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "web-1",
+        "command": "rm -rf /"
+      },
+      "ok": false
+    },
+    {
+      "name": "the pattern fails",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "Web 1"
+      },
+      "ok": false
+    },
+    {
+      "name": "a shell metacharacter",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "web-1;reboot"
+      },
+      "ok": false
+    },
+    {
+      "name": "a string over 63 characters by the pattern",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "ok": false
+    },
+    {
+      "name": "lines below the minimum",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "lines": 0
+      },
+      "ok": false
+    },
+    {
+      "name": "lines above the maximum",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "lines": 1001
+      },
+      "ok": false
+    },
+    {
+      "name": "lines with a fraction",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "lines": 1.5
+      },
+      "ok": false
+    },
+    {
+      "name": "lines as a string",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "lines": "5"
+      },
+      "ok": false
+    },
+    {
+      "name": "verbose as a string",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "verbose": "true"
+      },
+      "ok": false
+    },
+    {
+      "name": "sections too long",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "sections": [
+          "runtime",
+          "network",
+          "disks",
+          "logs",
+          "logs"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "a section not in the enum",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "sections": [
+          "secrets"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "sections not a list",
+      "schema": "diagnose",
+      "value": {
+        "sandbox": "a",
+        "sections": "runtime"
+      },
+      "ok": false
+    },
+    {
+      "name": "params a list",
+      "schema": "diagnose",
+      "value": [
+        "web-1"
+      ],
+      "ok": false
+    },
+    {
+      "name": "params null",
+      "schema": "diagnose",
+      "value": null,
+      "ok": false
+    },
+    {
+      "name": "three code points, six bytes",
+      "schema": "lengths",
+      "value": {
+        "s": "été"
+      },
+      "ok": true
+    },
+    {
+      "name": "two astral code points (four UTF-16 units)",
+      "schema": "lengths",
+      "value": {
+        "s": "😀😀"
+      },
+      "ok": true
+    },
+    {
+      "name": "four code points",
+      "schema": "lengths",
+      "value": {
+        "s": "abcd"
+      },
+      "ok": false
+    },
+    {
+      "name": "one code point",
+      "schema": "lengths",
+      "value": {
+        "s": "é"
+      },
+      "ok": false
+    }
+  ],
+  "namedSchemas": {
+    "diagnose": {
+      "type": "object",
+      "properties": {
+        "sandbox": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "description": "the sandbox to report on"
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "verbose": {
+          "type": "boolean"
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "runtime",
+              "network",
+              "disks",
+              "logs"
+            ]
+          },
+          "maxItems": 4
+        }
+      },
+      "required": [
+        "sandbox"
+      ],
+      "additionalProperties": false
+    },
+    "lengths": {
+      "type": "object",
+      "properties": {
+        "s": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 3
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

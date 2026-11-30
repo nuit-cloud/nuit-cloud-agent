@@ -1,0 +1,1017 @@
+{
+  "description": "validateDefinition: whether each parsed definition.json is valid.",
+  "cases": [
+    {
+      "name": "the diagnose definition",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": true
+    },
+    {
+      "name": "no privileges, no needs, a pre-release",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "2.0.0-rc.1",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": []
+      },
+      "ok": true
+    },
+    {
+      "name": "format 2",
+      "definition": {
+        "format": 2,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "an unknown field",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ],
+        "shell": "/bin/sh"
+      },
+      "ok": false
+    },
+    {
+      "name": "a name without a capability",
+      "definition": {
+        "format": 1,
+        "name": "runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "a name in upper case",
+      "definition": {
+        "format": 1,
+        "name": "Container-Management/diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "a version that is not x.y.z",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "an empty summary",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": " ",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "an entrypoint outside the archive",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "../bin/sh",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "an absolute entrypoint",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "/bin/sh",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "definition.json as the entrypoint",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "definition.json",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "params not an object schema",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "string"
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "params outside the subset",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {}
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "an unknown privilege",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "network"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "a privilege twice",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root",
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "timeoutSeconds 0",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 0,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "timeoutSeconds over an hour",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 3601,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "outputMaxBytes over 16 MiB",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 16777217,
+        "needs": [
+          "oci-saas-runtime"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "a need in upper case",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576,
+        "needs": [
+          "OCI"
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "needs missing",
+      "definition": {
+        "format": 1,
+        "name": "container-management/runtime-diagnose",
+        "version": "1.0.0",
+        "summary": "Reports the state of the Nuit Container Service runtime and one sandbox.",
+        "entrypoint": "run",
+        "params": {
+          "type": "object",
+          "properties": {
+            "sandbox": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "description": "the sandbox to report on"
+            },
+            "lines": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "verbose": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "runtime",
+                  "network",
+                  "disks",
+                  "logs"
+                ]
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "sandbox"
+          ],
+          "additionalProperties": false
+        },
+        "privileges": [
+          "root"
+        ],
+        "timeoutSeconds": 120,
+        "outputMaxBytes": 1048576
+      },
+      "ok": false
+    }
+  ]
+}

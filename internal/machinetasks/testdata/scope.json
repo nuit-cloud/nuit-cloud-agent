@@ -1,0 +1,114 @@
+{
+  "description": "scopeAllows(scope, name): an exact name, or <capability>/* for every task of that capability; nothing else is a wildcard. machineAllowed(entry, machine).",
+  "scope": [
+    {
+      "scope": [
+        "container-management/*"
+      ],
+      "name": "container-management/runtime-diagnose",
+      "ok": true
+    },
+    {
+      "scope": [
+        "container-management/runtime-diagnose"
+      ],
+      "name": "container-management/runtime-diagnose",
+      "ok": true
+    },
+    {
+      "scope": [
+        "container-management/runtime-diagnose"
+      ],
+      "name": "container-management/runtime-stop",
+      "ok": false
+    },
+    {
+      "scope": [
+        "container-management/*"
+      ],
+      "name": "nuit-cloud-servers/firewall-apply",
+      "ok": false
+    },
+    {
+      "scope": [
+        "container/*"
+      ],
+      "name": "container-management/runtime-diagnose",
+      "ok": false
+    },
+    {
+      "scope": [
+        "container-management/runtime-*"
+      ],
+      "name": "container-management/runtime-diagnose",
+      "ok": false
+    },
+    {
+      "scope": [
+        "*"
+      ],
+      "name": "container-management/runtime-diagnose",
+      "ok": false
+    },
+    {
+      "scope": [
+        "*/*"
+      ],
+      "name": "container-management/runtime-diagnose",
+      "ok": false
+    },
+    {
+      "scope": [],
+      "name": "container-management/runtime-diagnose",
+      "ok": false
+    },
+    {
+      "scope": [
+        "container-management/*"
+      ],
+      "name": "container-management/*",
+      "ok": false
+    }
+  ],
+  "machine": {
+    "id": "machine-0001",
+    "groups": [
+      "pool"
+    ]
+  },
+  "machines": [
+    {
+      "machines": "all",
+      "ok": true
+    },
+    {
+      "machines": {
+        "group": "pool"
+      },
+      "ok": true
+    },
+    {
+      "machines": {
+        "group": "control-plane"
+      },
+      "ok": false
+    },
+    {
+      "machines": {
+        "ids": [
+          "machine-0001",
+          "machine-0002"
+        ]
+      },
+      "ok": true
+    },
+    {
+      "machines": {
+        "ids": [
+          "machine-0002"
+        ]
+      },
+      "ok": false
+    }
+  ]
+}

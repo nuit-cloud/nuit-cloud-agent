@@ -24,6 +24,8 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/controlplane"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ingress"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/loop"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/machinetaskrun"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/machinetasks"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/observe"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ocisaascerts"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
@@ -195,6 +197,15 @@ func run(args []string) error {
 		},
 		Route:       c.Route,
 		ClockOffset: c.ClockOffset,
+		MachineTasks: &machinetaskrun.Agent{
+			Dir:       filepath.Join(*dir, "machine-tasks"),
+			MachineID: st.MachineID,
+			Keys:      st.Keys,
+			Fetch: func(ctx context.Context, digest string) ([]byte, error) {
+				return c.GetBytes(ctx, machinetaskrun.DefinitionPath(digest), machinetasks.DefaultArchiveMaxBytes)
+			},
+			Log: logger.Printf,
+		},
 		Runner: runner.Runner{
 			Version:             version,
 			Survey:              func(ctx context.Context) survey.Report { return survey.Collect(ctx, survey.Real()) },

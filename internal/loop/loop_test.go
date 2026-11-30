@@ -46,6 +46,10 @@ type fakePlatform struct {
 	// tooLargeWhenResult makes the platform answer 413 to any report that carries findings.
 	tooLargeWhenResult bool
 	reports            []reported
+	// trust and runs are what the check-in carries for machine tasks; runReports what the agent said about them.
+	trust      json.RawMessage
+	runs       []client.MachineTaskRun
+	runReports []client.RunReport
 }
 
 func (p *fakePlatform) CheckIn(context.Context) (*client.CheckInResponse, error) {
@@ -54,7 +58,14 @@ func (p *fakePlatform) CheckIn(context.Context) (*client.CheckInResponse, error)
 	if p.checkIn != nil {
 		return nil, p.checkIn
 	}
-	return &client.CheckInResponse{PollIntervalSeconds: 30, Tasks: p.offer}, nil
+	return &client.CheckInResponse{PollIntervalSeconds: 30, Tasks: p.offer, Trust: p.trust, MachineTaskRuns: p.runs}, nil
+}
+
+func (p *fakePlatform) ReportMachineTaskRun(_ context.Context, r client.RunReport) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.runReports = append(p.runReports, r)
+	return nil
 }
 
 func (p *fakePlatform) ReportTask(_ context.Context, id string, r client.Report) error {

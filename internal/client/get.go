@@ -25,6 +25,18 @@ func (c *Client) GetJSON(ctx context.Context, path string, maxBytes int64, out a
 	return c.jsonCall(ctx, http.MethodGet, path, nil, maxBytes, out, 20*time.Second)
 }
 
+// GetBytes asks the platform for path with the agent's credential (GET) and returns the answer's bytes as they are, at most maxBytes (more is
+// ErrTooLarge). Like GetJSON it uses every route, never follows a redirect and never puts the answer in an error. One attempt may take
+// two minutes: it carries a task definition's archive (up to 32 MiB).
+func (c *Client) GetBytes(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
+	var out rawBytes
+	err := c.jsonCall(ctx, http.MethodGet, path, nil, maxBytes, &out, postAttempt)
+	return out, err
+}
+
+// rawBytes, given as out, takes the answer's bytes undecoded.
+type rawBytes []byte
+
 // postAttempt is how long one attempt of a PostJSON may take: it carries a volume's chunk (a few hundred KiB) over what may be a slow link.
 const postAttempt = 2 * time.Minute
 
@@ -111,6 +123,10 @@ func (c *Client) jsonOnce(ctx context.Context, hc *http.Client, method, path str
 	}
 	if int64(len(data)) > maxBytes {
 		return ErrTooLarge, true
+	}
+	if raw, ok := out.(*rawBytes); ok {
+		*raw = data
+		return nil, true
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return ErrUnreadable, true

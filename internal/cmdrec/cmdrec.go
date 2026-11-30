@@ -65,6 +65,11 @@ type Spec struct {
 	// LineFilter, when set, keeps in Stdout only the stdout lines it accepts, and of those the last MaxStdout bytes (whole lines), so a long
 	// log can be searched without holding it. Not with Combined.
 	LineFilter func(line []byte) bool
+	// Stdin is what the program reads on its standard input; nil is nothing (end of input at once).
+	Stdin []byte
+	// KillGroup runs the program in a process group of its own and, when it is stopped, stops the whole group, so a program the agent did not
+	// write cannot leave children running past its time limit (unix only; elsewhere only the program is stopped).
+	KillGroup bool
 }
 
 // Output is what a run left.
@@ -174,6 +179,12 @@ func Run(ctx context.Context, s Spec) Output {
 	cmd.Dir = s.Dir
 	cmd.WaitDelay = waitDelay
 	cmd.Stdout = out
+	if s.Stdin != nil {
+		cmd.Stdin = bytes.NewReader(s.Stdin)
+	}
+	if s.KillGroup {
+		killGroup(cmd)
+	}
 	var lines *lineWriter
 	if s.LineFilter != nil {
 		lines = &lineWriter{keep: s.LineFilter, limit: max}

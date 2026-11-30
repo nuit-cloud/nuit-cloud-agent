@@ -6,10 +6,12 @@ import (
 	"errors"
 	"math/rand"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/client"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/machinetaskrun"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/state"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/taskverify"
@@ -19,6 +21,8 @@ import (
 type Platform interface {
 	CheckIn(ctx context.Context) (*client.CheckInResponse, error)
 	ReportTask(ctx context.Context, taskID string, report client.Report) error
+	// ReportMachineTaskRun says how a run of a task definition ended (refused, not run, or run).
+	ReportMachineTaskRun(ctx context.Context, report client.RunReport) error
 }
 
 // TaskRunner performs a verified task.
@@ -68,6 +72,8 @@ type Loop struct {
 	Route func() string
 	// ClockOffset is the platform's time minus this machine's, if it has been measured. A task's expiry is judged by this machine's time plus it.
 	ClockOffset func() (time.Duration, bool)
+	// MachineTasks runs signed task definitions (ADR 0007). Nil: runs the platform sends are only logged.
+	MachineTasks *machinetaskrun.Agent
 
 	mu      sync.Mutex
 	running bool
@@ -134,7 +140,56 @@ func (l *Loop) Once(ctx context.Context) (time.Duration, error) {
 			l.logf("busy: task %s (%s) left for the next check-in", task.ID, task.Name)
 		}
 	}
+	l.machineTasks(ctx, resp)
 	return interval, nil
+}
+
+// machineTasks keeps the trust file the platform sent and handles the runs of task definitions it delivered: each is checked, and one that
+// is refused is reported at once; one that is allowed runs in the same one-at-a-time slot as the compiled-in tasks, or is left for the next
+// check-in (not reported) when the slot is taken.
+func (l *Loop) machineTasks(ctx context.Context, resp *client.CheckInResponse) {
+	mt := l.MachineTasks
+	if mt == nil {
+		if len(resp.MachineTaskRuns) > 0 {
+			l.logf("the platform sent %d machine task run(s); this agent was not set up to run them", len(resp.MachineTaskRuns))
+		}
+		return
+	}
+	if len(resp.Trust) > 0 {
+		if err := mt.OfferTrust(resp.Trust); err != nil {
+			l.logf("did not keep the machine task trust file the platform sent: %v", err)
+		}
+	}
+	for _, d := range resp.MachineTaskRuns {
+		job, report := mt.Screen(d, resp.Trust, l.platformNow())
+		if report != nil {
+			l.logf("refused a machine task run %s: %s", report.RunID, describe(*report))
+			l.reportRun(ctx, *report)
+			continue
+		}
+		if !l.startJob(func() {
+			l.logf("running machine task %s", job.Name())
+			final := mt.Execute(ctx, job, l.platformNow)
+			l.reportRun(ctx, final)
+			l.logf("finished machine task %s: %s", job.Name(), describe(final))
+		}) {
+			l.logf("busy: machine task %s left for the next check-in", job.Name())
+		}
+	}
+}
+
+func describe(r client.RunReport) string {
+	switch {
+	case r.Refused != nil:
+		return "refused, " + r.Refused.Code + ": " + r.Refused.Reason
+	case r.Error != "":
+		return "not run: " + r.Error
+	case r.OK:
+		return "ok"
+	case r.Exit != nil:
+		return "failed, exit " + strconv.Itoa(*r.Exit)
+	}
+	return "failed"
 }
 
 // refused handles a task that must not run. If the signature verified, the platform is told why; if it did not, nothing in
@@ -150,31 +205,52 @@ func (l *Loop) refused(ctx context.Context, err error) {
 	}
 }
 
-func (l *Loop) start(ctx context.Context, task *taskverify.Task) bool {
+// claim takes the one-at-a-time slot; release gives it back.
+func (l *Loop) claim() bool {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.running {
-		l.mu.Unlock()
 		return false
 	}
 	l.running = true
+	return true
+}
+
+func (l *Loop) release() {
+	l.mu.Lock()
+	l.running = false
 	l.mu.Unlock()
+}
+
+// startJob runs fn in the background in the one-at-a-time slot; false when the slot is taken.
+func (l *Loop) startJob(fn func()) bool {
+	if !l.claim() {
+		return false
+	}
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		defer l.release()
+		fn()
+	}()
+	return true
+}
+
+func (l *Loop) start(ctx context.Context, task *taskverify.Task) bool {
+	if !l.claim() {
+		return false
+	}
 
 	// Remembered on disk BEFORE it runs: a crash in the middle can never lead to it running twice.
 	if err := l.State.MarkSeen(task.ID, l.now()); err != nil {
 		l.logf("could not save state before running %s, so not running it: %v", task.ID, err)
-		l.mu.Lock()
-		l.running = false
-		l.mu.Unlock()
+		l.release()
 		return true
 	}
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
-		defer func() {
-			l.mu.Lock()
-			l.running = false
-			l.mu.Unlock()
-		}()
+		defer l.release()
 		l.report(ctx, task.ID, client.Report{Status: "running"})
 		l.logf("running %s (%s)", task.Name, task.ID)
 		final := l.Runner.Run(ctx, task)
@@ -213,6 +289,27 @@ func (l *Loop) report(ctx context.Context, id string, r client.Report) {
 		l.sleep(ctx, time.Duration(attempt)*2*time.Second)
 	}
 	l.logf("could not report %s for task %s: %v", r.Status, id, err)
+}
+
+// reportRun sends a run's report, trying again like report does. One too large for the platform is sent again with its output cut down.
+func (l *Loop) reportRun(ctx context.Context, r client.RunReport) {
+	var err error
+	for attempt := 1; attempt <= reportAttempts; attempt++ {
+		if err = l.Platform.ReportMachineTaskRun(ctx, r); err == nil {
+			return
+		}
+		var se *client.StatusError
+		if errors.As(err, &se) && se.Status == http.StatusRequestEntityTooLarge && len(r.Output) > maxReportOutput {
+			l.logf("the report of machine task run %s was too large; sending it with its output cut down", r.RunID)
+			r.Output, r.OutputTruncated = profiles.Truncate(r.Output, maxReportOutput), true
+			continue
+		}
+		if errors.As(err, &se) && se.Status >= 400 && se.Status < 500 {
+			break
+		}
+		l.sleep(ctx, time.Duration(attempt)*2*time.Second)
+	}
+	l.logf("could not report machine task run %s: %v", r.RunID, err)
 }
 
 func (l *Loop) sleep(ctx context.Context, d time.Duration) {
