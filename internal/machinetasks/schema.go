@@ -36,13 +36,9 @@ var keywords = map[string][]string{
 	"array":   {"type", "items", "maxItems", "description"},
 }
 
-var (
-	backreference = regexp.MustCompile(`\\[1-9k]`)
-	// What RE2 reads and JavaScript (u flag) reads differently or not at all; refused here so the agent never accepts more than the platform.
-	re2Only = regexp.MustCompile(`\\[AzQEC]|\\[pP][^{]|\[:\^?[A-Za-z]+:\]`)
-)
+var backreference = regexp.MustCompile(`\\[1-9k]`)
 
-// PatternProblem says why a pattern is not in the shared syntax ("" when it is).
+// PatternProblem says why a pattern is not in the shared syntax ("" when it is): the checks of patternProblem in schema.ts, in its order.
 func PatternProblem(pattern string) string {
 	if utf16Len(pattern) > 512 {
 		return "is longer than 512 characters"
@@ -56,8 +52,11 @@ func PatternProblem(pattern string) string {
 	if backreference.MatchString(pattern) {
 		return "uses a backreference"
 	}
-	if re2Only.MatchString(pattern) {
-		return "uses syntax only Go reads (\\A, \\z, \\Q…\\E, \\C, \\pX or [:class:])"
+	if hasLoneSurrogate(pattern) {
+		return "has a lone surrogate, which is not a character"
+	}
+	if why := readPattern(pattern); why != "" {
+		return why
 	}
 	if _, err := compilePattern(pattern); err != nil {
 		return "is not a valid regular expression"
@@ -287,7 +286,10 @@ func paramProblems(schema map[string]any, value any, at string) []string {
 		if !ok {
 			return []string{at + ": must be a string"}
 		}
-		n := float64(utf8.RuneCountInString(s))
+		if hasLoneSurrogate(s) {
+			return []string{at + ": has a lone surrogate, which is not a character"}
+		}
+		n := float64(codePoints(s))
 		if lo, ok := schema["minLength"].(float64); ok && n < lo {
 			return []string{fmt.Sprintf("%s: must be at least %s characters", at, num(lo))}
 		}

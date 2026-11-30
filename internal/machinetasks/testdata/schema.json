@@ -319,6 +319,930 @@
       "ok": false
     },
     {
+      "name": "the pattern ^[A-Za-z0-9._-]+$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^[-a]$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[-a]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^[\\w.-]+$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[\\w.-]+$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^[^/]+$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[^/]+$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^\\d{1,5}$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\d{1,5}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^\\D\\W\\b\\B$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\D\\W\\b\\B$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^[\\d\\-z]$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[\\d\\-z]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^\\x41\\t\\n\\r\\f\\v$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\x41\\t\\n\\r\\f\\v$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\/$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\/$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^[\\[\\]\\-]$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[\\[\\]\\-]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^(a|b)*?c+?d??e{2}?$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(a|b)*?c+?d??e{2}?$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^(a{100}){10}$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(a{100}){10}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^(a{1000}){0}$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(a{1000}){0}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^.{1000}$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^.{1000}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^(a){0,1000}$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(a){0,1000}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^()$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^()$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^a|$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a|$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "the pattern ^é😀$",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^é😀$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": true
+    },
+    {
+      "name": "a pattern with \\s (Unicode in JavaScript, ASCII in Go)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\s$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\S",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\S+$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\s in a class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[\\sa]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\A",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\Aa$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\z",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a\\z$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\Q…\\E",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\Qa.b\\E$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\C",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\C$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\pL without braces",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\pL$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\p{L}",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\p{L}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\P{L}",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\P{L}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\p{Greek} (a Go script name)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\p{Greek}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\p{Script=Greek} (JavaScript only)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\p{Script=Greek}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a POSIX class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[[:alpha:]]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a negated POSIX class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[[:^digit:]]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with an unescaped [ in a class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[[]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\uXXXX",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\u0041$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\u{…}",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\u{41}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\x{…} (Go only)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\x{41}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\x with one hex digit",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\x4$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a count over 1000",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a{1001}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a count range over 1000",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a{0,1001}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with an open count over 1000",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a{1001,}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with nested counts multiplying past 1000",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(a{100}){11}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with nested open counts multiplying past 1000",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^(a{1000}){2,}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\0",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\0$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with an octal escape",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\012$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\cA",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\cA$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\a (Go only)",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\a$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\e",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\e$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\Z",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a\\Z$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\b in a class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[\\b]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with \\B in a class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[\\B]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with an escaped - outside a class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\-$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with an escaped letter",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\y$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with an empty class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[]a]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with an empty negated class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[^]a]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a - in the middle of a class",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[a-b-c]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a range from \\w",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[\\w-a]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a range to \\d",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^[a-\\d]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a lone {",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a{$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with {,n}",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a{,3}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a lone }",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a lone ]",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^]$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a repeated ^",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^^*$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a repeated \\b",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^\\b+a$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a repeat of a repeat",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a**$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a count of a count",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a{2}{3}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
+      "name": "a pattern with a lazy repeat repeated",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "s": {
+            "type": "string",
+            "pattern": "^a*??$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ok": false
+    },
+    {
       "name": "minLength over maxLength",
       "schema": {
         "type": "object",

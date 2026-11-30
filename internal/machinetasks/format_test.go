@@ -78,15 +78,57 @@ func TestPatternsMatchAsJavaScriptsDoOrAreRefused(t *testing.T) {
 			t.Errorf("%q: %v", value, got)
 		}
 	}
-	for _, p := range []string{`^\Aa$`, `^a\z$`, `^\Qa\E$`, `^\pL$`, `^[[:alpha:]]$`, `^(?i)a$`, `^(?=a)a$`, `^(a)\1$`, `^a`, `a$`, `^a\$`, `^[a-$`} {
-		if PatternProblem(p) == "" {
-			t.Errorf("%s accepted", p)
+	for p, why := range map[string]string{
+		`^\Aa$`: "not an escape", `^a\z$`: "not an escape", `^\pL$`: "property", `^\p{L}+$`: "property", `^[[:alpha:]]$`: "POSIX",
+		`^\s$`: "white space", `^\u0041$`: `\u`, `^a{1001}$`: "1000", `^(a{100}){11}$`: "multiply", `^(?i)a$`: "(?…)", `^(a)\1$`: "backreference",
+		`^a`: "anchored", `^a\$`: "anchored", `^[a-$`: "out of order", `^[a$`: "no closing ]", `^a**$`: "repeats a repeat", `^\b+$`: "assertion", `^[]a]$`: "empty class",
+		`^a{,3}$`: "lone {", `^a}$`: "lone }", `^[a-b-c]$`: `\-`, `^[\w-a]$`: `starting at \d`, `^\x4$`: "two hex digits", `^\0$`: "octal",
+	} {
+		if got := PatternProblem(p); !strings.Contains(got, why) {
+			t.Errorf("%s: %q, want %q", p, got, why)
 		}
 	}
-	for _, p := range []string{`^[a-z0-9][a-z0-9-]{0,62}$`, `^\p{L}+$`, `^(a|b)*$`, `^[:a]$`} {
+	for _, p := range []string{`^[a-z0-9][a-z0-9-]{0,62}$`, `^[\w.-]+$`, `^\d{1,5}$`, `^(a{100}){10}$`, `^[^/]+$`, `^(a|b)*?$`, `^\x41\.[\-a]$`, `^[:a]$`} {
 		if problem := PatternProblem(p); problem != "" {
 			t.Errorf("%s: %s", p, problem)
 		}
+	}
+}
+
+// A lone surrogate, which Go's decoder would turn into U+FFFD, is kept so it can be refused: in a param value (params-invalid) and in a pattern.
+func TestALoneSurrogateIsKeptAndRefused(t *testing.T) {
+	v, ok := ParseJSON([]byte(`{"a":"x\ud800y","b":"\udc00","c":"\ud83d\ude00","d":"\ufffd"}`))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	m := v.(map[string]any)
+	if !hasLoneSurrogate(m["a"].(string)) || !hasLoneSurrogate(m["b"].(string)) || hasLoneSurrogate(m["c"].(string)) || m["c"] != "😀" || m["d"] != "\ufffd" {
+		t.Errorf("%q", m)
+	}
+	if codePoints(m["a"].(string)) != 3 || utf16Len(m["a"].(string)) != 3 || utf16Len(m["c"].(string)) != 2 {
+		t.Error("a lone surrogate is not one code point and one code unit")
+	}
+	schema := map[string]any{"type": "string", "maxLength": 10.0}
+	if p := ParamProblems(schema, m["a"]); len(p) != 1 || !strings.Contains(p[0], "lone surrogate") {
+		t.Errorf("param: %v", p)
+	}
+	if p := ParamProblems(schema, m["d"]); len(p) != 0 {
+		t.Errorf("U+FFFD itself is a character: %v", p)
+	}
+	pat, _ := ParseJSON([]byte(`"^a\ud800$"`))
+	if !strings.Contains(PatternProblem(pat.(string)), "lone surrogate") {
+		t.Error("a pattern with a lone surrogate is accepted")
+	}
+	// The marker the decoding uses is never confused with the input's own characters.
+	if _, ok := ParseJSON([]byte(`{"a":"\ud800\ufdd0d800"}`)); ok {
+		t.Error("the marker beside a lone surrogate is accepted")
+	}
+	if v, ok := ParseJSON([]byte(`"\ufdd0d800"`)); !ok || hasLoneSurrogate(v.(string)) {
+		t.Error("the marker alone is misread")
+	}
+	// In a run's params, it is refused as params-invalid by CheckRun's last rule.
+	if p := ParamProblems(map[string]any{"type": "object", "properties": map[string]any{"s": schema}, "additionalProperties": false}, map[string]any{"s": m["b"]}); len(p) != 1 {
+		t.Errorf("%v", p)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 )
 
 // Task definitions (definition.ts). A definition is released by the capability that owns it: an archive holding definition.json and the
@@ -85,7 +84,7 @@ func ValidateDefinition(v any) (*TaskDefinition, []string) {
 	if s, ok := m["version"].(string); !ok || !versionShape.MatchString(s) {
 		p = append(p, "version must be x.y.z")
 	}
-	if s, ok := m["summary"].(string); !ok || strings.TrimFunc(s, jsWhitespace) == "" || utf8.RuneCountInString(s) > SummaryMaxLength {
+	if s, ok := m["summary"].(string); !ok || strings.TrimFunc(s, jsWhitespace) == "" || codePoints(s) > SummaryMaxLength {
 		p = append(p, fmt.Sprintf("summary must be a non-empty string of at most %d characters", SummaryMaxLength))
 	}
 	if s, ok := m["entrypoint"].(string); !ok || !IsSafePath(s) || s == DefinitionFile {

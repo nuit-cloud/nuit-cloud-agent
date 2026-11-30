@@ -1,6 +1,6 @@
 package machinetasks
 
-// testdata/*.json are the vectors of @nuit-cloud/machine-tasks 0.3.6 (nuit-cloud/packages, machine-tasks/vectors), copied unchanged. Every case
+// testdata/*.json are the vectors of @nuit-cloud/machine-tasks 0.3.7 (nuit-cloud/packages, machine-tasks/vectors), copied unchanged. Every case
 // in every file must give the verdict the TypeScript gives: a change to the format is made there, the vectors are regenerated and copied here.
 
 import (

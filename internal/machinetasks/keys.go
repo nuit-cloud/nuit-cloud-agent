@@ -24,8 +24,8 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
-	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -146,11 +146,30 @@ func openEnvelope(envelope any, domain string, keys []TrustedKey) (payload []byt
 // ParseJSON parses UTF-8 JSON bytes the way JavaScript's TextDecoder (fatal) and JSON.parse do: invalid UTF-8 is refused, a leading byte-order
 // mark is skipped, numbers are float64 (out of range: ±Inf, as JavaScript reads them), and nothing but whitespace may follow the value. ok is
 // false when they are not that.
+//
+// JSON.parse keeps a lone surrogate escape (\uD800 with no partner) as that code unit, where Go's decoder would put U+FFFD in its place. Here
+// it is kept as its WTF-8 bytes (ED A0 80 for D800), which no valid UTF-8 holds, so the rules can see it (hasLoneSurrogate) and count it as one
+// code point and one code unit, as JavaScript does.
 func ParseJSON(b []byte) (any, bool) {
 	if !utf8.Valid(b) {
 		return nil, false
 	}
 	b = bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
+	lone := loneSurrogateEscapes(b)
+	if len(lone) > 0 {
+		// Each is written as the marker U+FDD0 and its four hex digits, decoded, then turned into its WTF-8 bytes. An input that already holds
+		// the marker is refused rather than misread (a noncharacter beside a lone surrogate in one document).
+		if bytes.Contains(b, []byte("\xef\xb7\x90")) || bytes.Contains(bytes.ToLower(b), []byte(`\ufdd0`)) {
+			return nil, false
+		}
+		var out []byte
+		last := 0
+		for _, at := range lone {
+			out = append(append(append(out, b[last:at]...), `\ufdd0`...), b[at+2:at+6]...)
+			last = at + 6
+		}
+		b = append(out, b[last:]...)
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	var v any
@@ -160,8 +179,135 @@ func ParseJSON(b []byte) (any, bool) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, false
 	}
-	return numbersToFloat(v), true
+	v = numbersToFloat(v)
+	if len(lone) > 0 {
+		v = restoreSurrogates(v)
+	}
+	return v, true
 }
+
+// loneSurrogateEscapes is where, inside the JSON strings of b, a \uXXXX escape names a surrogate with no partner: a high one not followed at
+// once by an escaped low one, or a low one on its own. Each is the offset of its backslash.
+func loneSurrogateEscapes(b []byte) []int {
+	var out []int
+	hex4 := func(k int) (int, bool) {
+		if k+4 > len(b) {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(string(b[k:k+4]), 16, 16)
+		return int(v), err == nil
+	}
+	inString := false
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if !inString {
+			inString = c == '"'
+			continue
+		}
+		switch c {
+		case '"':
+			inString = false
+		case '\\':
+			if i+1 < len(b) && b[i+1] == 'u' {
+				v, ok := hex4(i + 2)
+				if !ok {
+					i++
+					continue
+				}
+				switch {
+				case v >= 0xd800 && v <= 0xdbff:
+					if i+7 < len(b) && b[i+6] == '\\' && b[i+7] == 'u' {
+						if w, ok := hex4(i + 8); ok && w >= 0xdc00 && w <= 0xdfff {
+							i += 11
+							continue
+						}
+					}
+					out = append(out, i)
+				case v >= 0xdc00 && v <= 0xdfff:
+					out = append(out, i)
+				}
+				i += 5
+				continue
+			}
+			i++
+		}
+	}
+	return out
+}
+
+const surrogateMarker = "\ufdd0"
+
+// wtf8 is the WTF-8 bytes of a surrogate code unit.
+func wtf8(v int) string {
+	return string([]byte{0xe0 | byte(v>>12), 0x80 | byte(v>>6&0x3f), 0x80 | byte(v&0x3f)})
+}
+
+func restoreString(s string) string {
+	if !strings.Contains(s, surrogateMarker) {
+		return s
+	}
+	var out strings.Builder
+	for {
+		k := strings.Index(s, surrogateMarker)
+		if k < 0 || k+len(surrogateMarker)+4 > len(s) {
+			out.WriteString(s)
+			return out.String()
+		}
+		out.WriteString(s[:k])
+		h := s[k+len(surrogateMarker) : k+len(surrogateMarker)+4]
+		v, _ := strconv.ParseUint(h, 16, 16)
+		out.WriteString(wtf8(int(v)))
+		s = s[k+len(surrogateMarker)+4:]
+	}
+}
+
+func restoreSurrogates(v any) any {
+	switch t := v.(type) {
+	case string:
+		return restoreString(t)
+	case map[string]any:
+		m := make(map[string]any, len(t))
+		for k, x := range t {
+			m[restoreString(k)] = restoreSurrogates(x)
+		}
+		return m
+	case []any:
+		for i, x := range t {
+			t[i] = restoreSurrogates(x)
+		}
+		return t
+	}
+	return v
+}
+
+// jsRunes is s as JavaScript sees its characters: each code point, and a lone surrogate (kept as WTF-8 by ParseJSON) as that code unit.
+func jsRunes(s string) []rune {
+	var out []rune
+	for i := 0; i < len(s); {
+		if i+2 < len(s) && s[i] == 0xed && s[i+1] >= 0xa0 && s[i+1] <= 0xbf && s[i+2] >= 0x80 && s[i+2] <= 0xbf {
+			out = append(out, rune(0xd000|int(s[i+1]&0x3f)<<6|int(s[i+2]&0x3f)))
+			i += 3
+			continue
+		}
+		r, n := utf8.DecodeRuneInString(s[i:])
+		out = append(out, r)
+		i += n
+	}
+	return out
+}
+
+// hasLoneSurrogate reports whether s holds a lone surrogate.
+func hasLoneSurrogate(s string) bool {
+	for _, r := range jsRunes(s) {
+		if r >= 0xd800 && r <= 0xdfff {
+			return true
+		}
+	}
+	return false
+}
+
+// codePoints is the length of [...s] in JavaScript.
+func codePoints(s string) int { return len(jsRunes(s)) }
 
 func numbersToFloat(v any) any {
 	switch t := v.(type) {
@@ -200,8 +346,11 @@ func isCount(v any) bool { return isSafeInteger(v) && v.(float64) >= 0 }
 // utf16Len is JavaScript's string length (UTF-16 code units).
 func utf16Len(s string) int {
 	n := 0
-	for _, r := range s {
-		n += len(utf16.Encode([]rune{r}))
+	for _, r := range jsRunes(s) {
+		n++
+		if r >= 0x10000 {
+			n++
+		}
 	}
 	return n
 }
