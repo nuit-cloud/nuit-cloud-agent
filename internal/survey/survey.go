@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/grubpassword"
 )
 
 // Report is the survey's result, sent to the platform as the task's findings.
@@ -37,8 +39,12 @@ type Report struct {
 	AuthorizedKeys []AuthorizedKey `json:"authorizedKeys"`
 	// RootPassword is root's password state from /etc/shadow (nuit-cloud/nuit-cloud#194): "none" (empty), "locked" (starts with ! or *),
 	// "set" (anything else); null when it could not be read (see collectionProblems). The field itself is never reported.
-	RootPassword *string  `json:"rootPassword"`
-	Problems     []string `json:"collectionProblems,omitempty"` // things the survey could not read, so a gap is not mistaken for a clean bill
+	RootPassword *string `json:"rootPassword"`
+	// GrubPassword is the GRUB password's state from /boot/grub/grub.cfg (nuit-cloud/nuit-cloud#195): unsupported, none, set,
+	// set-but-default-restricted or withheld, whether the agent's drop-in is there, and the fingerprint of its hash (never the hash); null
+	// when grub.cfg could not be read (see collectionProblems).
+	GrubPassword *grubpassword.State `json:"grubPassword"`
+	Problems     []string            `json:"collectionProblems,omitempty"` // things the survey could not read, so a gap is not mistaken for a clean bill
 }
 
 type OS struct {
@@ -249,6 +255,7 @@ func Collect(ctx context.Context, s Sources) Report {
 	r.Power = collectPower(ctx, s)
 	r.AuthorizedKeys = collectAuthorizedKeys(s, problem)
 	r.RootPassword = collectRootPassword(s, problem)
+	r.GrubPassword = collectGrubPassword(s, problem)
 	return r
 }
 

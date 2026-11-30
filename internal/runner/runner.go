@@ -22,6 +22,7 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/connectivity"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/controlplane"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/fwconfirm"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/grubpassword"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/hostname"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ingress"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/lanscan"
@@ -100,6 +101,9 @@ type Runner struct {
 	// RootConsole sets or locks root's console password (root-console): its zero value works on the real machine (chpasswd, usermod,
 	// /etc/shadow); tests give it a scratch root and a stub.
 	RootConsole rootconsole.Console
+	// Grub sets or removes the GRUB password (grub-password): its zero value works on the real machine (/etc/grub.d, update-grub,
+	// /boot/grub/grub.cfg); tests give it a scratch root and a stand-in update-grub.
+	Grub grubpassword.Grub
 	// SSHKeys removes unknown keys from the login account's authorized_keys (ssh-key-remove): its zero value works on the real machine
 	// (/etc/passwd, a transient systemd unit for the write); tests give it a scratch root and a stub writer.
 	SSHKeys sshkeyremove.Remover
@@ -119,7 +123,7 @@ func (r Runner) RestartRequested() bool { return r.Restart != nil && r.Restart.L
 
 // Names is the catalog: what this agent can do.
 func (r Runner) Names() []string {
-	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", "ssh-key-remove", ocisaascerts.Name, runtimediag.DiagnoseName, runtimediag.ForceStopName}
+	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", grubpassword.Name, "ssh-key-remove", ocisaascerts.Name, runtimediag.DiagnoseName, runtimediag.ForceStopName}
 }
 
 // Run performs one task, bounded by its timeout, and says how it went. It never panics the agent: a task that blows up is a
@@ -178,6 +182,8 @@ func (r Runner) Run(ctx context.Context, task *taskverify.Task) (report client.R
 		return r.tenantAddress(ctx, task)
 	case "root-console":
 		return r.rootConsole(ctx, task)
+	case grubpassword.Name:
+		return r.grubPassword(ctx, task)
 	case "ssh-key-remove":
 		return r.sshKeyRemove(ctx, task)
 	case ocisaascerts.Name:
@@ -1126,6 +1132,29 @@ func (r Runner) rootConsole(ctx context.Context, task *taskverify.Task) client.R
 		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
 	}
 	return client.Report{Status: "done", ExitCode: &zero, Output: "root's console password is set (" + res.Scheme + ")", Result: res}
+}
+
+// grubPassword sets or removes the GRUB password (nuit-cloud/nuit-cloud#195). The params are checked again here (exactly {action: set,
+// hash} with a GRUB PBKDF2-SHA512 hash, or exactly {action: remove}); anything else changes nothing. The hash is never in the report, only
+// its fingerprint. A set that would leave the default entry asking for the password is put back as it was and fails.
+func (r Runner) grubPassword(ctx context.Context, task *taskverify.Task) client.Report {
+	one, zero := 1, 0
+	p, err := grubpassword.Parse(task.Params)
+	if err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+	}
+	if p.Action == "remove" {
+		res, err := r.Grub.Remove(ctx)
+		if err != nil {
+			return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+		}
+		return client.Report{Status: "done", ExitCode: &zero, Output: "the platform's GRUB password is removed (GRUB password: " + res.State + ")", Result: res}
+	}
+	res, err := r.Grub.Set(ctx, p)
+	if err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+	}
+	return client.Report{Status: "done", ExitCode: &zero, Output: fmt.Sprintf("the GRUB password is set (user %s, %s): the default entry %q boots without it; %d Linux entries boot without it, %d need it", res.Superuser, res.Fingerprint, res.DefaultEntry, res.Unrestricted, res.Guarded), Result: res}
 }
 
 // sshKeyRemove takes keys the registry does not know out of the login account's authorized_keys, by fingerprint
