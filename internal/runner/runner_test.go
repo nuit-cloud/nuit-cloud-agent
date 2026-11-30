@@ -309,19 +309,21 @@ func smokeTask(ns string) *taskverify.Task {
 
 func TestTheSmokeTestPassesOnlyWhenItSaysSoAndExitsZero(t *testing.T) {
 	r := newRunner()
-	r.Smoke = func(_ context.Context, ns string) (string, int, error) {
+	r.Smoke = func(_ context.Context, ns, _ string) (string, int, error) {
 		return "pod up in " + ns + "\nSMOKE OK\n", 0, nil
 	}
 	if rep := r.Run(context.Background(), smokeTask("nuit-cloud-platform")); rep.Status != "done" || rep.Result.(map[string]any)["passed"] != true {
 		t.Errorf("%+v", rep)
 	}
-	r.Smoke = func(context.Context, string) (string, int, error) {
+	r.Smoke = func(context.Context, string, string) (string, int, error) {
 		return "GET http://10.89.0.2/ -> 000\nSMOKE FAILED\n", 1, nil
 	}
 	if rep := r.Run(context.Background(), smokeTask("nuit-cloud-platform")); rep.Status != "failed" || !strings.Contains(rep.Output, "SMOKE FAILED") {
 		t.Errorf("%+v", rep)
 	}
-	r.Smoke = func(context.Context, string) (string, int, error) { return "SMOKE OK but the script died\n", 2, nil }
+	r.Smoke = func(context.Context, string, string) (string, int, error) {
+		return "SMOKE OK but the script died\n", 2, nil
+	}
 	if rep := r.Run(context.Background(), smokeTask("x")); rep.Status != "failed" {
 		t.Errorf("an exit status of 2 passed: %+v", rep)
 	}
@@ -330,15 +332,71 @@ func TestTheSmokeTestPassesOnlyWhenItSaysSoAndExitsZero(t *testing.T) {
 func TestTheSmokeTestRefusesAnOddNamespaceAndReportsAMissingScript(t *testing.T) {
 	r := newRunner()
 	called := false
-	r.Smoke = func(context.Context, string) (string, int, error) { called = true; return "", 0, nil }
+	r.Smoke = func(context.Context, string, string) (string, int, error) { called = true; return "", 0, nil }
 	if rep := r.Run(context.Background(), smokeTask("../etc; rm -rf /")); rep.Status != "failed" || called {
 		t.Errorf("%+v called=%v", rep, called)
 	}
-	r.Smoke = func(context.Context, string) (string, int, error) {
+	r.Smoke = func(context.Context, string, string) (string, int, error) {
 		return "", 0, errors.New("the runtime's smoke test is not on this machine")
 	}
 	if rep := r.Run(context.Background(), smokeTask("nuit-cloud-platform")); rep.Status != "failed" || !strings.Contains(rep.Output, "not on this machine") {
 		t.Errorf("%+v", rep)
+	}
+}
+
+func smokeTaskAt(ns string, addr any) *taskverify.Task {
+	t := smokeTask(ns)
+	t.Params["tenantAddress"] = addr
+	return t
+}
+
+func TestTheSmokeTestIsGivenTheTenantAddressWhenTheScriptTakesIt(t *testing.T) {
+	r := newRunner()
+	var got []string
+	r.SmokeKnowsTenantAddress = func(context.Context) bool { return true }
+	r.Smoke = func(_ context.Context, ns, addr string) (string, int, error) {
+		got = append(got, addr)
+		return "published port: 10.20.255.3:40123 answered\nSMOKE OK\n", 0, nil
+	}
+	rep := r.Run(context.Background(), smokeTaskAt("nuit-cloud-platform", "10.20.255.3"))
+	res, _ := rep.Result.(map[string]any)
+	if rep.Status != "done" || len(got) != 1 || got[0] != "10.20.255.3" || res["tenantAddress"] != "10.20.255.3" || res["tenantAddressSkipped"] != nil {
+		t.Errorf("%+v got=%v", rep, got)
+	}
+	// without the parameter, nothing is passed and the script is not asked
+	asked := false
+	r.SmokeKnowsTenantAddress = func(context.Context) bool { asked = true; return true }
+	got = nil
+	if rep := r.Run(context.Background(), smokeTask("nuit-cloud-platform")); rep.Status != "done" || len(got) != 1 || got[0] != "" || asked {
+		t.Errorf("%+v got=%v asked=%v", rep, got, asked)
+	}
+}
+
+func TestAnOlderSmokeScriptRunsWithoutTheTenantAddressAndTheResultSaysSo(t *testing.T) {
+	r := newRunner()
+	var got []string
+	r.SmokeKnowsTenantAddress = func(context.Context) bool { return false }
+	r.Smoke = func(_ context.Context, ns, addr string) (string, int, error) {
+		got = append(got, addr)
+		return "SMOKE OK\n", 0, nil
+	}
+	rep := r.Run(context.Background(), smokeTaskAt("nuit-cloud-platform", "10.20.255.3"))
+	res, _ := rep.Result.(map[string]any)
+	if rep.Status != "done" || len(got) != 1 || got[0] != "" || res["tenantAddress"] != nil ||
+		!strings.Contains(res["tenantAddressSkipped"].(string), "does not take --tenant-address") || !strings.Contains(rep.Output, "no published port was proved on 10.20.255.3") {
+		t.Errorf("%+v got=%v", rep, got)
+	}
+}
+
+func TestTheSmokeTestRefusesATenantAddressThatIsNotAnIPv4Address(t *testing.T) {
+	r := newRunner()
+	called := false
+	r.SmokeKnowsTenantAddress = func(context.Context) bool { return true }
+	r.Smoke = func(context.Context, string, string) (string, int, error) { called = true; return "SMOKE OK\n", 0, nil }
+	for _, bad := range []any{"10.20.255.3 --x", "--tenant-address", "10.20.255", "999.1.1.1", "::1", "", 42, []any{"10.0.0.1"}} {
+		if rep := r.Run(context.Background(), smokeTaskAt("nuit-cloud-platform", bad)); rep.Status != "failed" || called {
+			t.Errorf("%#v: %+v called=%v", bad, rep, called)
+		}
 	}
 }
 

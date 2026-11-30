@@ -80,8 +80,12 @@ type Runner struct {
 	FirewallConfirm func(ctx context.Context) (fwconfirm.Result, error)
 	// Scan asks which addresses of a private range answer on the machine's network; injectable for tests.
 	Scan func(ctx context.Context, first, last string) (lanscan.Result, error)
-	// Smoke runs the runtime's smoke test in a namespace and returns what it printed and its exit status; injectable for tests.
-	Smoke func(ctx context.Context, namespace string) (string, int, error)
+	// Smoke runs the runtime's smoke test in a namespace (with the node's tenant address when tenantAddress is not empty) and returns
+	// what it printed and its exit status; injectable for tests.
+	Smoke func(ctx context.Context, namespace, tenantAddress string) (string, int, error)
+	// SmokeKnowsTenantAddress says whether the installed smoke test takes --tenant-address (bundles before oci-saas b7d141a do not);
+	// injectable for tests.
+	SmokeKnowsTenantAddress func(ctx context.Context) bool
 	// Repair asks the container runtime about, or ends, supervisors that serve no container (action "list" or "end"); injectable for tests.
 	Repair func(ctx context.Context, action string) (string, int, error)
 	// SetHostname changes the machine's hostname (hostname.Setter; injectable so tests touch no real machine).
@@ -425,18 +429,29 @@ var smokeNamespace = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 // SmokePath is where the runtime feature keeps the bundle's smoke test (copied from the verified bundle when it is installed).
 const SmokePath = "/usr/local/lib/nuit-cloud/oci-saas-smoke.sh"
 
-// RunSmoke is the real smoke test: the script the runtime's install left on the machine, run as root.
-func RunSmoke(ctx context.Context, namespace string) (string, int, error) {
+// RunSmoke is the real smoke test: the script the runtime's install left on the machine, run as root. A tenant address (already
+// checked) is passed as --tenant-address, so the script also proves a published port answering there. Fixed argv, never a shell.
+func RunSmoke(ctx context.Context, namespace, tenantAddress string) (string, int, error) {
 	if _, err := os.Stat(SmokePath); err != nil {
 		return "", 0, fmt.Errorf("the runtime's smoke test is not on this machine (%s): apply the nuit-container-service profile first", SmokePath)
 	}
-	out, err := exec.CommandContext(ctx, "bash", SmokePath, namespace).CombinedOutput()
+	argv := []string{SmokePath, namespace}
+	if tenantAddress != "" {
+		argv = append(argv, "--tenant-address", tenantAddress)
+	}
+	out, err := exec.CommandContext(ctx, "bash", argv...).CombinedOutput()
 	exit := 0
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		exit, err = ee.ExitCode(), nil
 	}
 	return string(out), exit, err
+}
+
+// SmokeKnowsTenantAddress asks the installed smoke test whether it takes --tenant-address, the way features.sh asks a bundle's
+// install.sh about --keep-policy: a fixed grep of the script, nothing run from it.
+func SmokeKnowsTenantAddress(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "grep", "-q", "--", "--tenant-address", SmokePath).Run() == nil
 }
 
 // The runtime's own program and state root on a machine the Nuit Container Service runtime is installed on.
@@ -565,23 +580,53 @@ func journalExec(ctx context.Context, argv []string) (string, string, error) {
 	return stdout.String(), stderr.String(), err
 }
 
-// smoke runs the runtime's smoke test. It passes only if the script says so (SMOKE OK) and exits 0.
+// smoke runs the runtime's smoke test. It passes only if the script says so (SMOKE OK) and exits 0. An optional tenantAddress (the
+// node's own address on the tenant network, an IPv4 address and nothing else) is handed to the script as --tenant-address, so it also
+// proves a published port answering there; a script too old to take it runs without it, and the result says so.
 func (r Runner) smoke(ctx context.Context, task *taskverify.Task) client.Report {
 	one := 1
 	ns, _ := task.Params["namespace"].(string)
 	if !smokeNamespace.MatchString(ns) {
 		return client.Report{Status: "failed", ExitCode: &one, Output: "the smoke test needs a namespace name"}
 	}
+	addr := ""
+	if v, ok := task.Params["tenantAddress"]; ok && v != nil {
+		s, isString := v.(string)
+		if !isString || !ipv4.MatchString(s) || net.ParseIP(s) == nil {
+			return client.Report{Status: "failed", ExitCode: &one, Output: "the smoke test's tenant address is not an IPv4 address"}
+		}
+		addr = s
+	}
+	skipped := ""
+	if addr != "" {
+		knows := r.SmokeKnowsTenantAddress
+		if knows == nil {
+			knows = SmokeKnowsTenantAddress
+		}
+		if !knows(ctx) {
+			skipped = "the installed smoke test does not take --tenant-address (an older runtime bundle): ran without it, so no published port was proved on " + addr
+			addr = ""
+		}
+	}
 	run := r.Smoke
 	if run == nil {
 		run = RunSmoke
 	}
-	out, exit, err := run(ctx, ns)
+	out, exit, err := run(ctx, ns, addr)
 	if err != nil {
 		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
 	}
+	if skipped != "" {
+		out = skipped + "\n" + out
+	}
 	passed := exit == 0 && strings.Contains(out, "SMOKE OK")
 	res := map[string]any{"namespace": ns, "passed": passed}
+	if addr != "" {
+		res["tenantAddress"] = addr
+	}
+	if skipped != "" {
+		res["tenantAddressSkipped"] = skipped
+	}
 	status := "done"
 	if !passed {
 		status = "failed"
