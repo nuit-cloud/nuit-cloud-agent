@@ -174,7 +174,17 @@ func run(args []string) error {
 	}
 	facts.TrustedKeyIDs = st.KeyIDs
 	c.Observer = facts
+	machineTasks := &machinetaskrun.Agent{
+		Dir:       filepath.Join(*dir, "machine-tasks"),
+		MachineID: st.MachineID,
+		Keys:      st.Keys,
+		Fetch: func(ctx context.Context, digest string) ([]byte, error) {
+			return c.GetBytes(ctx, machinetaskrun.DefinitionPath(digest), machinetasks.DefaultArchiveMaxBytes)
+		},
+	}
+	c.TrustVersion = machineTasks.TrustVersion
 	logger := log.New(os.Stderr, "", log.LstdFlags|log.LUTC)
+	machineTasks.Log = logger.Printf
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -195,17 +205,9 @@ func run(args []string) error {
 				logger.Printf("could not save the platform's fallback addresses: %v", err)
 			}
 		},
-		Route:       c.Route,
-		ClockOffset: c.ClockOffset,
-		MachineTasks: &machinetaskrun.Agent{
-			Dir:       filepath.Join(*dir, "machine-tasks"),
-			MachineID: st.MachineID,
-			Keys:      st.Keys,
-			Fetch: func(ctx context.Context, digest string) ([]byte, error) {
-				return c.GetBytes(ctx, machinetaskrun.DefinitionPath(digest), machinetasks.DefaultArchiveMaxBytes)
-			},
-			Log: logger.Printf,
-		},
+		Route:        c.Route,
+		ClockOffset:  c.ClockOffset,
+		MachineTasks: machineTasks,
 		Runner: runner.Runner{
 			Version:             version,
 			Survey:              func(ctx context.Context) survey.Report { return survey.Collect(ctx, survey.Real()) },

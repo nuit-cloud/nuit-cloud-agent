@@ -35,6 +35,9 @@ type Client struct {
 	// Observer, if set, reads the small facts the platform asks for with the check-in (see internal/observe). Nothing is read or sent unless the
 	// platform's last answer listed the kind, this agent knows it, and it is due.
 	Observer Observer
+	// TrustVersion, if set, is the highest machine-task trust file version accepted (machinetaskrun.Agent.TrustVersion), sent with each
+	// check-in; unset sends 0.
+	TrustVersion func() int64
 	// Now is the clock, replaceable in tests.
 	Now func() time.Time
 	// offset is the platform's time minus this machine's, as last measured from a check-in answer; offsetKnown says there has been one.
@@ -292,6 +295,9 @@ type sentRecord struct {
 
 type checkInBody struct {
 	Observations []Observation `json:"observations,omitempty"`
+	// MachineTaskTrustVersion is the highest machine-task trust file version this agent has accepted (0: none), so the platform sends `trust`
+	// only when it has a newer one.
+	MachineTaskTrustVersion int64 `json:"machineTaskTrustVersion"`
 }
 
 const (
@@ -358,7 +364,11 @@ func (c *Client) CheckIn(ctx context.Context) (*CheckInResponse, error) {
 	list, updates := c.due(ctx)
 	var out CheckInResponse
 	sent := c.now()
-	err := c.do(ctx, "/api/agent/checkin", checkInBody{Observations: list}, true, &out)
+	var trustVersion int64
+	if c.TrustVersion != nil {
+		trustVersion = c.TrustVersion()
+	}
+	err := c.do(ctx, "/api/agent/checkin", checkInBody{Observations: list, MachineTaskTrustVersion: trustVersion}, true, &out)
 	if err == nil {
 		c.mu.Lock()
 		// The platform's time, taken to be that of the middle of the exchange.

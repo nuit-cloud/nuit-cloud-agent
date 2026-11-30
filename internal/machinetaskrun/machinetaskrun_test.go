@@ -350,3 +350,16 @@ func TestTheCacheStaysWithinItsSize(t *testing.T) {
 		t.Error("cached bytes that are not their digest")
 	}
 }
+
+// The version the check-in sends is the highest accepted: 0 before any, and it stays after an older one is refused.
+func TestTrustVersionIsTheHighestAccepted(t *testing.T) {
+	a := newAgent(t, t.TempDir(), &fetcher{})
+	if a.TrustVersion() != 0 {
+		t.Fatalf("before any: %d", a.TrustVersion())
+	}
+	_ = a.OfferTrust(mtfixture.Trust(9))
+	_ = a.OfferTrust(mtfixture.Trust(8))
+	if a.TrustVersion() != 9 {
+		t.Errorf("%d", a.TrustVersion())
+	}
+}

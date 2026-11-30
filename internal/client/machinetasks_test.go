@@ -71,3 +71,28 @@ func TestCheckInCarriesTrustAndRunsAndARunIsReportedToItsRoute(t *testing.T) {
 		t.Errorf("400: %v", err)
 	}
 }
+
+// Every check-in says which trust file version the agent holds (0 when none, or when it was not told), so the platform sends `trust` only when newer.
+func TestCheckInSaysWhichTrustVersionTheAgentHolds(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		_, _ = w.Write([]byte(`{"pollIntervalSeconds":30}`))
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "1", true)
+	c.Credential = "nca_x"
+	if _, err := c.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	version := int64(0)
+	c.TrustVersion = func() int64 { return version }
+	_, _ = c.CheckIn(context.Background())
+	version = 7
+	_, _ = c.CheckIn(context.Background())
+	if len(bodies) != 3 || bodies[0]["machineTaskTrustVersion"] != 0.0 || bodies[1]["machineTaskTrustVersion"] != 0.0 || bodies[2]["machineTaskTrustVersion"] != 7.0 {
+		t.Errorf("%v", bodies)
+	}
+}
