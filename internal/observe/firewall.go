@@ -35,10 +35,12 @@ type FirewallCounter struct {
 	Bytes   uint64 `json:"bytes"`
 }
 
-// FirewallHit is one destination a pod rule counted in the last 24 hours (as logged; the log is rate-limited, so Count is a sample).
-// Nothing about the source is kept.
+// FirewallHit is one source-to-destination flow a firewall rule counted in the last 24 hours (as logged; the log is rate-limited, so Count
+// is a sample). Src is the packet's source address as logged (nuit-cloud/nuit-cloud#91), so the platform can say who a would-be-dropped
+// packet came from; it is empty when the line named none it could read.
 type FirewallHit struct {
 	Rule  string `json:"rule"`
+	Src   string `json:"src"`
 	Dst   string `json:"dst"`
 	Port  int    `json:"port"`
 	Proto string `json:"proto"`
@@ -139,22 +141,28 @@ func knownCounter(name string) bool {
 	return false
 }
 
-// ParseFirewallLog reads kernel log lines the pod rules wrote (`nc-pod_private IN=cni0 ... SRC=… DST=10.10.10.140 ... PROTO=TCP SPT=… DPT=5432`)
-// and returns the most frequent destinations, at most 20. A line from another prefix, or whose destination is not an IPv4 address, is skipped.
+// ParseFirewallLog reads kernel log lines the firewall's rules wrote (`nc-pod_private IN=cni0 ... SRC=10.89.0.5 DST=10.10.10.140 ...
+// PROTO=TCP SPT=… DPT=5432`) and returns the most frequent flows, each (rule, source, destination, port, protocol) once, at most 20. A
+// line from another prefix, or whose destination is not an IP address, is skipped; a source that is missing or not an address is left
+// empty. IPv6 addresses (which the kernel logs in full) are reported in their short form.
 func ParseFirewallLog(log string) []FirewallHit {
 	counts := map[FirewallHit]int{}
 	for _, line := range strings.Split(log, "\n") {
 		line = strings.TrimSpace(line)
 		rule, rest, ok := strings.Cut(line, " ")
+		rule = strings.TrimSuffix(rule, ":")
 		if !ok || !strings.HasPrefix(rule, "nc-") || !knownCounter(rule[3:]) {
 			continue
 		}
 		hit := FirewallHit{Rule: rule[3:], Proto: "other"}
+		var src, dst string
 		for _, f := range strings.Fields(rest) {
 			k, v, _ := strings.Cut(f, "=")
 			switch k {
+			case "SRC":
+				src = v
 			case "DST":
-				hit.Dst = v
+				dst = v
 			case "DPT":
 				if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 65535 {
 					hit.Port = n
@@ -168,9 +176,11 @@ func ParseFirewallLog(log string) []FirewallHit {
 				}
 			}
 		}
-		if a, err := netip.ParseAddr(hit.Dst); err != nil || !a.Is4() || a.String() != hit.Dst {
+		var okDst bool
+		if hit.Dst, okDst = logAddr(dst); !okDst {
 			continue
 		}
+		hit.Src, _ = logAddr(src)
 		if hit.Proto == "other" {
 			hit.Port = 0
 		}
@@ -195,12 +205,28 @@ func ParseFirewallLog(log string) []FirewallHit {
 		if a.Port != b.Port {
 			return a.Port < b.Port
 		}
-		return a.Proto < b.Proto
+		if a.Proto != b.Proto {
+			return a.Proto < b.Proto
+		}
+		return a.Src < b.Src
 	})
 	if len(out) > maxFirewallRecent {
 		out = out[:maxFirewallRecent]
 	}
 	return out
+}
+
+// logAddr reads an address as the kernel log writes it: an IPv4 address exactly (no leading zeros or other spellings), or an IPv6 one
+// without a zone, returned in its short form.
+func logAddr(v string) (string, bool) {
+	a, err := netip.ParseAddr(v)
+	if err != nil || a.Zone() != "" {
+		return "", false
+	}
+	if a.Is4() {
+		return v, a.String() == v
+	}
+	return a.String(), true
 }
 
 // version is a digest of everything reported: a firewall whose counters do not move sends nothing new.
@@ -212,7 +238,7 @@ func (f FirewallFacts) version() string {
 		fmt.Fprintf(h, "|%s=%d/%d", name, v.Packets, v.Bytes)
 	}
 	for _, r := range f.Recent {
-		fmt.Fprintf(h, "|%s,%s,%d,%s,%d", r.Rule, r.Dst, r.Port, r.Proto, r.Count)
+		fmt.Fprintf(h, "|%s,%s,%s,%d,%s,%d", r.Rule, r.Src, r.Dst, r.Port, r.Proto, r.Count)
 	}
 	return "f" + hex.EncodeToString(h.Sum(nil))[:12]
 }

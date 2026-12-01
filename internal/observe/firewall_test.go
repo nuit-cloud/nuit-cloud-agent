@@ -20,7 +20,12 @@ const kernelLog = `nc-pod_private IN=cni0 OUT=eth0 MAC=aa:bb:cc:dd:ee:ff:11:22:3
 nc-pod_private IN=cni0 OUT=eth0 SRC=10.89.0.6 DST=10.10.10.140 LEN=60 PROTO=TCP SPT=40313 DPT=5432 SYN URGP=0
 nc-pod_private IN=cni0 OUT=eth0 SRC=10.89.0.5 DST=10.10.10.140 LEN=60 PROTO=TCP SPT=40314 DPT=5432 SYN URGP=0
 nc-pod_input IN=ocisaas0 OUT= SRC=10.89.0.7 DST=10.10.10.161 LEN=70 PROTO=UDP SPT=5353 DPT=5335 LEN=50
-nc-pod_input IN=ocisaas0 OUT= SRC=fd00::7 DST=fd00::1 LEN=70 PROTO=UDP SPT=5353 DPT=5335 LEN=50
+nc-pod_input IN=ocisaas0 OUT= SRC=fd00:0000:0000:0000:0000:0000:0000:0007 DST=fd00:0000:0000:0000:0000:0000:0000:0001 LEN=70 PROTO=UDP SPT=5353 DPT=5335 LEN=50
+nc-admin_other: IN=eth0 OUT=cni0 MAC=aa:bb:cc:dd:ee:ff:11:22:33:44:55:66:08:00 SRC=10.20.255.13 DST=10.89.0.31 LEN=60 TOS=0x00 PREC=0x00 TTL=62 ID=0 DF PROTO=TCP SPT=51544 DPT=53443 WINDOW=64240 RES=0x00 SYN URGP=0
+nc-admin_other IN=eth0 OUT=cni0 SRC=10.20.255.13 DST=10.89.0.31 LEN=60 PROTO=TCP SPT=51545 DPT=53443 SYN URGP=0
+nc-host_route IN=eth0.5 OUT=eth0.31 DST=10.31.0.10 LEN=60 PROTO=TCP SPT=40001 DPT=22 SYN
+nc-host_route IN=eth0.5 OUT=eth0.31 SRC=10.20.0.009 DST=10.31.0.10 LEN=60 PROTO=TCP SPT=40002 DPT=22 SYN
+nc-pod_private IN=cni0 SRC=10.89.0.5 DST=fe80::1%cni0 PROTO=TCP DPT=22
 nc-admin_other IN=eth0 OUT=cni0 SRC=192.0.2.9 DST=10.89.0.9 LEN=60 PROTO=TCP SPT=5000 DPT=5380 SYN
 nc-host_route IN=eth0.5 OUT=eth0.31 SRC=10.20.0.9 DST=10.31.0.10 LEN=60 PROTO=TCP SPT=40000 DPT=22 SYN
 nc-pod_private IN=cni0 OUT=eth0 SRC=10.89.0.5 DST=10.20.0.1 LEN=84 PROTO=ICMP TYPE=8 CODE=0 ID=1 SEQ=1
@@ -52,7 +57,7 @@ func firewallCollector(nft string, nftErr error, rules string, log string) (Coll
 	}, &ran
 }
 
-func TestTheFirewallObservationReportsTheModeTheCountersAndWhatWasCountedWithoutSources(t *testing.T) {
+func TestTheFirewallObservationReportsTheModeTheCountersAndWhatWasCountedFromWhere(t *testing.T) {
 	c, ran := firewallCollector(nftCounters, nil, "# Written by the nuit-cloud agent (profile nuit-cloud-firewall). Edit the task, not this file.\n# pod-mode: observe\ntable inet nuit_cloud\n", kernelLog)
 	data, v, err := c.Collect(context.Background(), Firewall)
 	if err != nil || !versionOK.MatchString(v) {
@@ -65,21 +70,24 @@ func TestTheFirewallObservationReportsTheModeTheCountersAndWhatWasCountedWithout
 	if f.Counters["pod_input"] != (FirewallCounter{12, 960}) || f.Counters["pod_private"] != (FirewallCounter{3400, 512000}) || f.Counters["admin_other"] != (FirewallCounter{}) || f.Counters["host_route"] != (FirewallCounter{7, 420}) || len(f.Counters) != 4 {
 		t.Errorf("counters %+v", f.Counters)
 	}
+	// one entry per (rule, source, destination, port, protocol); a source that is missing or not an address is empty, not a reason to drop
+	// the line; IPv6 is shortened; the prefix is read with or without a colon
 	want := []FirewallHit{
-		{Rule: "pod_private", Dst: "10.10.10.140", Port: 5432, Proto: "tcp", Count: 3},
-		{Rule: "admin_other", Dst: "10.89.0.9", Port: 5380, Proto: "tcp", Count: 1},
-		{Rule: "host_route", Dst: "10.31.0.10", Port: 22, Proto: "tcp", Count: 1},
-		{Rule: "pod_input", Dst: "10.10.10.161", Port: 5335, Proto: "udp", Count: 1},
-		{Rule: "pod_private", Dst: "10.20.0.1", Port: 0, Proto: "other", Count: 1},
+		{Rule: "admin_other", Src: "10.20.255.13", Dst: "10.89.0.31", Port: 53443, Proto: "tcp", Count: 2},
+		{Rule: "host_route", Src: "", Dst: "10.31.0.10", Port: 22, Proto: "tcp", Count: 2},
+		{Rule: "pod_private", Src: "10.89.0.5", Dst: "10.10.10.140", Port: 5432, Proto: "tcp", Count: 2},
+		{Rule: "admin_other", Src: "192.0.2.9", Dst: "10.89.0.9", Port: 5380, Proto: "tcp", Count: 1},
+		{Rule: "host_route", Src: "10.20.0.9", Dst: "10.31.0.10", Port: 22, Proto: "tcp", Count: 1},
+		{Rule: "pod_input", Src: "10.89.0.7", Dst: "10.10.10.161", Port: 5335, Proto: "udp", Count: 1},
+		{Rule: "pod_input", Src: "fd00::7", Dst: "fd00::1", Port: 5335, Proto: "udp", Count: 1},
+		{Rule: "pod_private", Src: "10.89.0.6", Dst: "10.10.10.140", Port: 5432, Proto: "tcp", Count: 1},
+		{Rule: "pod_private", Src: "10.89.0.5", Dst: "10.20.0.1", Port: 0, Proto: "other", Count: 1},
 	}
 	if fmt.Sprint(f.Recent) != fmt.Sprint(want) {
 		t.Errorf("recent\n got %+v\nwant %+v", f.Recent, want)
 	}
 	b, _ := json.Marshal(f)
-	if strings.Contains(string(b), "10.89.0.5") || strings.Contains(string(b), "SRC") || strings.Contains(string(b), "192.0.2.9") || strings.Contains(string(b), "10.20.0.9") {
-		t.Errorf("a source address was reported: %s", b)
-	}
-	if !strings.Contains(string(b), `"counters":{"admin_other":{"packets":0,"bytes":0}`) || !strings.Contains(string(b), `"recent":[{"rule":"pod_private","dst":"10.10.10.140","port":5432,"proto":"tcp","count":3}`) {
+	if !strings.Contains(string(b), `"counters":{"admin_other":{"packets":0,"bytes":0}`) || !strings.Contains(string(b), `"recent":[{"rule":"admin_other","src":"10.20.255.13","dst":"10.89.0.31","port":53443,"proto":"tcp","count":2}`) {
 		t.Errorf("shape: %s", b)
 	}
 	if len(*ran) != 2 || (*ran)[0] != "nft -j list counters table inet nuit_cloud" || !strings.HasPrefix((*ran)[1], "journalctl -k --since=-24h -g ^nc- -o cat") {
@@ -89,8 +97,11 @@ func TestTheFirewallObservationReportsTheModeTheCountersAndWhatWasCountedWithout
 	_, again, _ := c.Collect(context.Background(), Firewall)
 	c2, _ := firewallCollector(strings.Replace(nftCounters, `"packets": 12`, `"packets": 13`, 1), nil, "# x\n# pod-mode: observe\n", kernelLog)
 	_, moved, _ := c2.Collect(context.Background(), Firewall)
-	if again != v || moved == v {
-		t.Errorf("%q %q %q", v, again, moved)
+	// a packet from another source to the same destination is a new entry, so a new version
+	c3, _ := firewallCollector(nftCounters, nil, "# x\n# pod-mode: observe\n", strings.Replace(kernelLog, "SRC=10.89.0.6", "SRC=10.89.0.8", 1))
+	_, otherSrc, _ := c3.Collect(context.Background(), Firewall)
+	if again != v || moved == v || otherSrc == v {
+		t.Errorf("%q %q %q %q", v, again, moved, otherSrc)
 	}
 }
 
