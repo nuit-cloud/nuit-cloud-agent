@@ -120,6 +120,10 @@ type RuntimeFacts struct {
 	VolumeDisks *[]VolumeDisk `json:"volumeDisks,omitempty"`
 	// VolumeDisksCapped says there were more than MaxVolumeDisks and only the first were listed.
 	VolumeDisksCapped bool `json:"volumeDisksCapped,omitempty"`
+	// VolumeGrowths is the recent grows of persistent volumes the runtime's events journal records, each with what the guest said of its
+	// filesystem (volumeGrowths: at most MaxVolumeGrowths, in volume order; nuit-cloud/nuit-cloud#237). Left out when not read or when the
+	// journal cannot be read; an empty list is a node with no grow in the end of its journal (or no journal yet).
+	VolumeGrowths *[]VolumeGrowth `json:"volumeGrowths,omitempty"`
 	// Trust is what guest-artifacts says about the node's artifact and policy keys and certificates (nuit-cloud/nuit-cloud#8); left out
 	// on a machine without guest-artifacts.
 	Trust *TrustFacts `json:"trust,omitempty"`
@@ -216,6 +220,8 @@ type Collector struct {
 	RuntimeKubeletDir func(ctx context.Context) string
 	// VolumesRoot is where the runtime keeps persistent volume images (volume.DefaultRoot); "" means they are not listed.
 	VolumesRoot string
+	// EventsJournal is the runtime's node event journal (EventsJournal); "" means volume growths are not read.
+	EventsJournal string
 	// TrustExec runs guest-artifacts for the runtime observation's trust (cmdrec.Run); nil means trust is not read.
 	TrustExec cmdrec.Exec
 	// FileExists says whether a regular file is there (GuestArtifactsBinary decides whether trust is read).
@@ -264,7 +270,7 @@ func Real() Collector {
 		b, err := os.ReadFile(FirewallRules)
 		return string(b), err
 	}, ReadIngressState: readIngressState, ListDir: listFiles, RuntimeKubeletDir: realRuntimeKubeletDir, VolumesRoot: volume.DefaultRoot,
-		TrustExec: cmdrec.Run, FileExists: fileExists}
+		EventsJournal: EventsJournal, TrustExec: cmdrec.Run, FileExists: fileExists}
 }
 
 // realRuntimeKubeletDir reads the environment of the runtime's running containerd (systemd's main process of containerd-ocisaas): the
@@ -404,6 +410,13 @@ func (c Collector) runtime(ctx context.Context) (any, string, error) {
 		if disks, capped, ok := volumeDisks(c.VolumesRoot); ok {
 			facts.VolumeDisks, facts.VolumeDisksCapped = &disks, capped
 			key += volumeDisksKey(disks, capped)
+		}
+	}
+	// the end of the events journal only, read defensively: a journal that cannot be read leaves the growths out, never the observation
+	if c.EventsJournal != "" {
+		if growths, ok := volumeGrowths(c.EventsJournal); ok {
+			facts.VolumeGrowths = &growths
+			key += volumeGrowthsKey(growths)
 		}
 	}
 	// only a machine with the runtime gets here, and of those only one with guest-artifacts reports its trust
