@@ -667,6 +667,11 @@ ADDR_STATIC_FILE="/etc/network/interfaces.d/nuit-cloud-address"
 
 # addr_net_of <address> <prefix> -> the number of the subnet the address is in (the same for two addresses in one subnet)
 addr_net_of() { awk -v ip="$1" -v pl="$2" 'BEGIN {split(ip, o, "."); v = ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]; b = 2 ^ (32 - pl); print int(v / b)}'; }
+# addr_is_private <address>: an IPv4 address in 10/8, 172.16/12 or 192.168/16
+addr_is_private() {
+  addr_is_ipv4 "$1" || return 1
+  case "$1" in 10.* | 192.168.*) return 0 ;; 172.*) _o2="${1#172.}"; _o2="${_o2%%.*}"; [ "$_o2" -ge 16 ] && [ "$_o2" -le 31 ] ;; *) return 1 ;; esac
+}
 addr_is_ipv4() { printf '%s' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! printf '%s' "$1" | grep -Eq '(^|\.)(25[6-9]|2[6-9][0-9]|[3-9][0-9][0-9])(\.|$)'; }
 
 # ─── VLAN interface names (nuit-cloud/nuit-cloud#197) ────────────────────────────────────────────────────────────────────────────
@@ -986,7 +991,7 @@ addr_vlan_do() {
   vlan_name_free "$mvif" "$par" "$vid" || { echo "  $mvif exists already and is not VLAN $vid on $par: set $target by hand" >&2; return 3; }
   # from the untagged network, or again onto the same VLAN (a move that did not finish); from one VLAN onto another is a person's job
   [ "$A_IF" = "$par" ] || [ "$A_IF" = "$mvif" ] || { echo "  the default route is on the VLAN interface $A_IF already: moving from one VLAN to another is left to a person" >&2; return 3; }
-  [ ! -e "$(p "/etc/network/interfaces.d/nuit-cloud-vlan$vid")" ] || { echo "  VLAN $vid is this machine's tenant VLAN: the management address cannot go on it" >&2; return 3; }
+  [ ! -e "$(p "/etc/network/interfaces.d/nuit-cloud-vlan$vid")" ] || { echo "  VLAN $vid is this machine's tenant VLAN or platform services network: the management address cannot go on it" >&2; return 3; }
   if [ "$A_IF" = "$par" ] && [ "$(addr_net_of "$A_CUR" "$mpfx")" = "$(addr_net_of "$target" "$mpfx")" ]; then
     echo "  $target/$mpfx overlaps the machine's current network ($A_CUR on $par): that is not a move to another network" >&2; return 3
   fi
@@ -1134,6 +1139,40 @@ ROLLBACK
 VLAN_TABLE="${VLAN_TABLE:-105}"
 VLAN_MARK="${VLAN_MARK:-0x5}"
 
+# ─── The platform services network (nuit-cloud/nuit-cloud#251) ─────────────────────────────────────────────────────────────────────────
+# ncs_platform_vlan (profile nuit-cloud-platform-network) puts the machine on a second VLAN, the platform services network (10.32.0.0/24 on
+# VLAN 32, decided 8 Dec 2026; the values come only from the signed task: NCS_PSN_ID, NCS_PSN_ADDRESS, NCS_PSN_PREFIX, NCS_PSN_GATEWAY),
+# with a static address of its own. It is the tenant VLAN's feature with the same rendering and safeguards (the helpers below work on
+# whichever VLAN vlan_ctx names), and these differences, so the two never touch each other:
+#   * its own file /etc/network/interfaces.d/nuit-cloud-vlan<id>, saying in its first line that ncs_platform_vlan manages it;
+#   * its own routing table (132) and CONNMARK (0x20): a connection that arrived on it is marked, the mark is restored on packets from
+#     other interfaces (a reply from a container), and "fwmark 0x20 lookup 132" (1032) sends those replies back by its gateway;
+#   * a source rule "from <its address> lookup 132" (1033): what the machine itself sends from that address leaves by it too;
+#   * table 132 holds "default via <gateway>" and the network's own route from its address, so the network's other hosts are reached
+#     directly, not through the router;
+#   * rp_filter=2 on its interface, as on the tenant VLAN;
+#   * no pod rules: pods reach the platform services network only through the router (their traffic goes by the tenant VLAN, 1045);
+#   * its own rollback unit (nuit-cloud-platform-vlan-rollback) and state directory ($ADDR_DIR/platform-vlan);
+#   * pruning of its own rules only: a rule to table 132 other than its two (an address it had before) is stale. The tenant VLAN's
+#     pruning only ever looks at rules from ocisaas0 to the main table and the old 0x31 mark, so neither removes the other's rules.
+# The tenant-address task's `post-up ip addr add` lines in its file are kept, as in the tenant VLAN's file.
+PSN_TABLE="${PSN_TABLE:-132}"
+PSN_MARK="${PSN_MARK:-0x20}"
+
+# vlan_ctx tenant|platform: which VLAN the helpers below work on (V_*), from the variables the agent passes for it
+vlan_ctx() {
+  case "$1" in
+    tenant)
+      V_KIND=tenant V_FEATURE=ncs_vlan V_NAME="tenant VLAN" V_ID="${NCS_VLAN_ID:-}" V_ADDRESS="${NCS_VLAN_ADDRESS:-}" V_PREFIX="${NCS_VLAN_PREFIX:-}"
+      V_GATEWAY="${NCS_VLAN_GATEWAY:-}" V_TENANTS="${NCS_VLAN_TENANT_ADDRESSES:-}" V_TABLE="$VLAN_TABLE" V_MARK="$VLAN_MARK" V_ITEMS="$VLAN_ROUTE_ITEMS"
+      V_UNIT=nuit-cloud-vlan-rollback V_DIR="$ADDR_DIR/vlan" V_CARRIES=" and the tenant addresses" V_ID_MIN=1 ;;
+    platform)
+      V_KIND=platform V_FEATURE=ncs_platform_vlan V_NAME="platform services network" V_ID="${NCS_PSN_ID:-}" V_ADDRESS="${NCS_PSN_ADDRESS:-}"
+      V_PREFIX="${NCS_PSN_PREFIX:-}" V_GATEWAY="${NCS_PSN_GATEWAY:-}" V_TENANTS="" V_TABLE="$PSN_TABLE" V_MARK="$PSN_MARK" V_ITEMS="pm ps"
+      V_UNIT=nuit-cloud-platform-vlan-rollback V_DIR="$ADDR_DIR/platform-vlan" V_CARRIES="" V_ID_MIN=2 ;;
+  esac
+}
+
 # Pod routing (nuit-cloud/nuit-cloud#197). Nuit Container Service pods sit on the bridge ocisaas0 and are masqueraded as whatever
 # interface their traffic leaves by. Once the management address and the default route moved onto the management VLAN, pod traffic
 # followed the main table out of the management network. Policy rules route it by where it comes from instead:
@@ -1163,23 +1202,28 @@ VLAN_POD_IF=ocisaas0
 VLAN_OLD_MGMT_MARK=0x31
 # the pods' own address range (Nuit Container Service), shared with the firewall (FW_POD_RANGE)
 POD_RANGE="10.89.0.0/16"
-# the items, in the order they are added: p1 pv p2 (the policy rules)
+# the items, in the order they are added: p1 pv p2 (the policy rules). The platform services network's are pm ps (its mark's rule, its
+# source rule; see vlan_ctx).
 VLAN_ROUTE_ITEMS="p1 pv p2"
 # the tenant VLAN's network (NCS_VLAN_ADDRESS/NCS_VLAN_PREFIX, checked by vlan_inputs_ok before any rule is made)
-vlan_pod_net() { vlan_net_cidr "$NCS_VLAN_ADDRESS" "$NCS_VLAN_PREFIX"; }
-vlan_rule_sel() { # vlan_rule_sel <p1|pv|p2> -> the policy rule's selector (in the order "ip rule show" prints it)
+vlan_pod_net() { vlan_net_cidr "$V_ADDRESS" "$V_PREFIX"; }
+vlan_rule_sel() { # vlan_rule_sel <p1|pv|p2|pm|ps> -> the policy rule's selector (in the order "ip rule show" prints it)
   case "$1" in
     p1) echo "to $POD_RANGE iif $VLAN_POD_IF lookup main" ;;
     pv) echo "to $(vlan_pod_net) iif $VLAN_POD_IF lookup main" ;;
-    p2) echo "iif $VLAN_POD_IF lookup $VLAN_TABLE" ;;
+    p2) echo "iif $VLAN_POD_IF lookup $V_TABLE" ;;
+    pm) echo "fwmark $V_MARK lookup $V_TABLE" ;;
+    ps) echo "from $V_ADDRESS lookup $V_TABLE" ;;
   esac
 }
-vlan_rule_prio() { case "$1" in p1) echo 1040 ;; pv) echo 1041 ;; p2) echo 1045 ;; esac; }
-vlan_rule_re() { # vlan_rule_re <p1|pv|p2> -> a grep -Ew pattern for the rule in "ip -4 rule show" (attached or not)
+vlan_rule_prio() { case "$1" in p1) echo 1040 ;; pv) echo 1041 ;; p2) echo 1045 ;; pm) echo 1032 ;; ps) echo 1033 ;; esac; }
+vlan_rule_re() { # vlan_rule_re <p1|pv|p2|pm|ps> -> a grep -Ew pattern for the rule in "ip -4 rule show" (attached or not)
   case "$1" in
     p1) echo "to $(vlan_re "$POD_RANGE") iif $VLAN_POD_IF ([[]detached[]] )?lookup main" ;;
     pv) echo "to $(vlan_re "$(vlan_pod_net)") iif $VLAN_POD_IF ([[]detached[]] )?lookup main" ;;
-    p2) echo "iif $VLAN_POD_IF ([[]detached[]] )?lookup $VLAN_TABLE" ;;
+    p2) echo "iif $VLAN_POD_IF ([[]detached[]] )?lookup $V_TABLE" ;;
+    pm) echo "from all fwmark $V_MARK lookup $V_TABLE" ;;
+    ps) echo "from $(vlan_re "$V_ADDRESS") lookup $V_TABLE" ;;
   esac
 }
 # vlan_pod_stale -> each stale policy rule in place, as "<selector> priority <n>" (what "ip rule del" and "ip rule add" take): any rule
@@ -1200,6 +1244,32 @@ vlan_pod_stale() { # vlan_pod_stale [shown]
       if (odd) { print "?"; next }
       sub(/^from all /, "", out); print out " priority " pr }'
 }
+# psn_stale [shown] -> each stale rule of the platform services network in place, as vlan_pod_stale gives them: any rule to its own table
+# other than exactly its mark's rule and its source rule (a source rule for an address it had before). Rules to any other table, the
+# tenant VLAN's among them, are never given.
+psn_stale() { # psn_stale [shown]
+  ip -4 rule show 2>/dev/null | awk -v shown="${1:-}" -v t="$V_TABLE" -v k1="from all $(vlan_rule_sel pm)" -v k2="$(vlan_rule_sel ps)" '
+    $1 ~ /^[0-9]+:$/ {
+      pr = substr($1, 1, length($1) - 1); out = ""; tb = ""; odd = 0; raw = $0; sub(/^[0-9]+:[ \t]*/, "", raw)
+      for (j = 2; j <= NF; j++) { if ($j == "[detached]") continue; if ($j !~ /^[A-Za-z0-9._\/:-]+$/) odd = 1
+        if ($j == "lookup") tb = $(j + 1); out = out (out == "" ? "" : " ") $j }
+      if (tb != t || out == k1 || out == k2) next
+      if (shown != "") { print raw; next }
+      if (odd) { print "?"; next }
+      sub(/^from all /, "", out); print out " priority " pr }'
+}
+# vlan_stale [shown] and vlan_mangle_stale_of: the stale rules of the VLAN vlan_ctx names (the platform services network has no stale mangle rules)
+vlan_stale() { if [ "$V_KIND" = platform ]; then psn_stale "$@"; else vlan_pod_stale "$@"; fi; }
+vlan_mangle_stale_of() { [ "$V_KIND" = platform ] || vlan_mangle_stale; }
+# vlan_mark_rule <new|restore> <interface> -> the mangle PREROUTING rule (after "-A PREROUTING") that marks a connection arriving on the VLAN,
+# or restores its mark on packets from other interfaces
+vlan_mark_rule() {
+  case "$1" in
+    new) echo "-i $2 -m conntrack --ctstate NEW -j CONNMARK --set-mark $V_MARK" ;;
+    restore) echo "! -i $2 -m connmark --mark $V_MARK -j CONNMARK --restore-mark" ;;
+  esac
+}
+
 # vlan_mangle_stale -> each stale mangle PREROUTING rule in place (#205), as "iptables -S" prints it without its "-A PREROUTING": any
 # that sets the old management mark on a connection (CONNMARK --set-mark, which iptables shows as --set-xmark 0x31/0xffffffff) or
 # matches a connection by it (-m connmark --mark) to restore it, whatever its interface (the management interface may have moved since):
@@ -1226,7 +1296,7 @@ vlan_item_persisted() { # vlan_item_persisted <item> <file>: the file puts it ba
 }
 # Add each item that is missing. The ones added are listed in <file>, if given, for the rollback.
 vlan_route_ensure() { # vlan_route_ensure [file]
-  for _ri in $VLAN_ROUTE_ITEMS; do
+  for _ri in $V_ITEMS; do
     vlan_item_has "$_ri" && continue
     vlan_item_add "$_ri" || return 1
     [ -z "${1:-}" ] || echo "$_ri" >>"$1"
@@ -1236,22 +1306,25 @@ vlan_route_ensure() { # vlan_route_ensure [file]
 # and <mangle file>, if given, for the rollback to put back; nothing is removed unless every stale rule can be read.
 # shellcheck disable=SC2086 # the rule's words are split on purpose (plain words only, see vlan_pod_stale and vlan_mangle_stale)
 vlan_route_prune() { # vlan_route_prune [file] [file of what is meant to go] [mangle file]
-  if vlan_pod_stale | grep -qx '?'; then echo "  a rule from $VLAN_POD_IF to the main table could not be read: remove it by hand" >&2; return 1; fi
-  if vlan_mangle_stale | grep -qx '?'; then echo "  a mangle rule with the mark $VLAN_OLD_MGMT_MARK could not be read: remove it by hand" >&2; return 1; fi
-  [ -z "${2:-}" ] || vlan_pod_stale shown | sed 's/^/rule /' >>"$2"
-  vlan_pod_stale | while IFS= read -r _rs; do
+  if vlan_stale | grep -qx '?'; then
+    if [ "$V_KIND" = platform ]; then echo "  a rule to table $V_TABLE could not be read: remove it by hand" >&2; else echo "  a rule from $VLAN_POD_IF to the main table could not be read: remove it by hand" >&2; fi
+    return 1
+  fi
+  if vlan_mangle_stale_of | grep -qx '?'; then echo "  a mangle rule with the mark $VLAN_OLD_MGMT_MARK could not be read: remove it by hand" >&2; return 1; fi
+  [ -z "${2:-}" ] || vlan_stale shown | sed 's/^/rule /' >>"$2"
+  vlan_stale | while IFS= read -r _rs; do
     [ -n "$_rs" ] || continue
     ip rule del $_rs || return 1
     [ -z "${1:-}" ] || printf '%s\n' "$_rs" >>"$1"
   done || return 1
-  vlan_mangle_stale | while IFS= read -r _ms; do
+  vlan_mangle_stale_of | while IFS= read -r _ms; do
     [ -n "$_ms" ] || continue
     iptables -t mangle -D PREROUTING $_ms || return 1
     [ -z "${3:-}" ] || printf '%s\n' "$_ms" >>"$3"
   done
 }
 
-vlan_file() { printf '/etc/network/interfaces.d/nuit-cloud-vlan%s' "$NCS_VLAN_ID"; }
+vlan_file() { printf '/etc/network/interfaces.d/nuit-cloud-vlan%s' "$V_ID"; }
 
 # vlan_tenant_lines <vlan interface> [existing file] -> the tenant lines: every `ip addr add <a>/` line already in the file (not comments),
 # as it is, then one line for each given address the file does not have yet. One line per address (the first kept), in that order. A
@@ -1269,59 +1342,65 @@ vlan_tenant_lines() {
       _seen="$_seen$_ta "
       if addr_is_ipv4 "$_ta" && vlan_in_net "$_ta"; then
         _tre="$(printf '%s' "$_ta" | sed 's/\./\\./g')"
-        printf '%s\n' "$_tl" | sed "s#ip addr add $_tre/[0-9]*#ip addr add $_ta/$NCS_VLAN_PREFIX#"
+        printf '%s\n' "$_tl" | sed "s#ip addr add $_tre/[0-9]*#ip addr add $_ta/$V_PREFIX#"
       else
         printf '%s\n' "$_tl"
       fi
     done <"$_tf"
   fi
-  for _ta in ${NCS_VLAN_TENANT_ADDRESSES:-}; do
+  for _ta in $V_TENANTS; do
     case "$_seen" in *" $_ta "*) continue;; esac
     _seen="$_seen$_ta "
-    echo "    post-up ip addr add ${_ta}/${NCS_VLAN_PREFIX} dev ${_tv} 2>/dev/null || true"
+    echo "    post-up ip addr add ${_ta}/${V_PREFIX} dev ${_tv} 2>/dev/null || true"
   done
 }
 
 # vlan_render <parent> [existing file] [VLAN interface] -> the stanza on stdout, keeping the existing file's tenant lines. The VLAN
 # interface is <parent>.<id> unless given, or unless that would not fit (vlan<id>, which then names its parent with vlan-raw-device).
 vlan_render() { # vlan_render <parent> [existing file] [VLAN interface]
-  _if="$1"; _vif="${3:-$(vlan_ifname "$_if" "$NCS_VLAN_ID")}"
+  _if="$1"; _vif="${3:-$(vlan_ifname "$_if" "$V_ID")}"
   _vsys="$(printf '%s' "$_vif" | tr . /)"   # sysctl writes a dot in an interface name as a slash
+  if [ "$V_KIND" = platform ]; then
+    echo "# Managed by the nuit-cloud agent (ncs_platform_vlan): this machine's address on the platform services network."
+  else
+    echo "# Managed by the nuit-cloud agent (ncs_vlan): the tenant VLAN slice the platform allocated for this machine."
+  fi
   cat <<EOF
-# Managed by the nuit-cloud agent (ncs_vlan): the tenant VLAN slice the platform allocated for this machine.
 auto ${_vif}
 iface ${_vif} inet static
-    address ${NCS_VLAN_ADDRESS}/${NCS_VLAN_PREFIX}
+    address ${V_ADDRESS}/${V_PREFIX}
 EOF
-  [ "$_vif" = "$_if.$NCS_VLAN_ID" ] || echo "    vlan-raw-device ${_if}"
+  [ "$_vif" = "$_if.$V_ID" ] || echo "    vlan-raw-device ${_if}"
   cat <<EOF
     pre-up modprobe 8021q 2>/dev/null || true
-    pre-up ip link show ${_vif} >/dev/null 2>&1 || ip link add link ${_if} name ${_vif} type vlan id ${NCS_VLAN_ID}
+    pre-up ip link show ${_vif} >/dev/null 2>&1 || ip link add link ${_if} name ${_vif} type vlan id ${V_ID}
     pre-up sysctl -qw net.ipv4.conf.${_vsys}.promote_secondaries=1 2>/dev/null || true
 EOF
   vlan_tenant_lines "$_vif" "${2:-}"
+  _mn="$(vlan_mark_rule new "$_vif")"; _mr="$(vlan_mark_rule restore "$_vif")"
   cat <<EOF
     post-up sysctl -qw net.ipv4.conf.${_vsys}.rp_filter=2
-    post-up iptables -t mangle -C PREROUTING -i ${_vif} -m conntrack --ctstate NEW -j CONNMARK --set-mark ${VLAN_MARK} 2>/dev/null || iptables -t mangle -A PREROUTING -i ${_vif} -m conntrack --ctstate NEW -j CONNMARK --set-mark ${VLAN_MARK}
-    post-up iptables -t mangle -C PREROUTING ! -i ${_vif} -m connmark --mark ${VLAN_MARK} -j CONNMARK --restore-mark 2>/dev/null || iptables -t mangle -A PREROUTING ! -i ${_vif} -m connmark --mark ${VLAN_MARK} -j CONNMARK --restore-mark
-    post-up ip route replace default via ${NCS_VLAN_GATEWAY} dev ${_vif} table ${VLAN_TABLE}
-    post-up ip rule show | grep -q "fwmark ${VLAN_MARK} lookup ${VLAN_TABLE}" || ip rule add fwmark ${VLAN_MARK} lookup ${VLAN_TABLE} priority 1050
-    post-up ip -4 rule show | grep -Ewq '$(vlan_rule_re p1)' || ip rule add $(vlan_rule_sel p1) priority $(vlan_rule_prio p1)
-    post-up ip -4 rule show | grep -Ewq '$(vlan_rule_re pv)' || ip rule add $(vlan_rule_sel pv) priority $(vlan_rule_prio pv)
-    post-up ip -4 rule show | grep -Ewq '$(vlan_rule_re p2)' || ip rule add $(vlan_rule_sel p2) priority $(vlan_rule_prio p2)
-    pre-down ip rule del $(vlan_rule_sel p2) 2>/dev/null || true
-    pre-down ip rule del $(vlan_rule_sel pv) 2>/dev/null || true
-    pre-down ip rule del $(vlan_rule_sel p1) 2>/dev/null || true
-    pre-down ip rule del fwmark ${VLAN_MARK} lookup ${VLAN_TABLE} 2>/dev/null || true
-    pre-down iptables -t mangle -D PREROUTING ! -i ${_vif} -m connmark --mark ${VLAN_MARK} -j CONNMARK --restore-mark 2>/dev/null || true
-    pre-down iptables -t mangle -D PREROUTING -i ${_vif} -m conntrack --ctstate NEW -j CONNMARK --set-mark ${VLAN_MARK} 2>/dev/null || true
-    pre-down ip route flush table ${VLAN_TABLE} 2>/dev/null || true
+    post-up iptables -t mangle -C PREROUTING ${_mn} 2>/dev/null || iptables -t mangle -A PREROUTING ${_mn}
+    post-up iptables -t mangle -C PREROUTING ${_mr} 2>/dev/null || iptables -t mangle -A PREROUTING ${_mr}
+EOF
+  vlan_table_routes "$_vif" | while IFS= read -r _rt; do printf '    post-up ip route replace %s table %s\n' "$_rt" "$V_TABLE"; done
+  # the tenant VLAN's own mark rule (1050) is written as it always was; the platform services network's is one of its items (pm)
+  [ "$V_KIND" = platform ] || printf '    post-up ip rule show | grep -q "fwmark %s lookup %s" || ip rule add fwmark %s lookup %s priority 1050\n' "$V_MARK" "$V_TABLE" "$V_MARK" "$V_TABLE"
+  for _ri in $V_ITEMS; do
+    printf "    post-up ip -4 rule show | grep -Ewq '%s' || ip rule add %s priority %s\n" "$(vlan_rule_re "$_ri")" "$(vlan_rule_sel "$_ri")" "$(vlan_rule_prio "$_ri")"
+  done
+  for _ri in $(printf '%s\n' $V_ITEMS | vlan_reverse); do printf '    pre-down ip rule del %s 2>/dev/null || true\n' "$(vlan_rule_sel "$_ri")"; done
+  [ "$V_KIND" = platform ] || printf '    pre-down ip rule del fwmark %s lookup %s 2>/dev/null || true\n' "$V_MARK" "$V_TABLE"
+  cat <<EOF
+    pre-down iptables -t mangle -D PREROUTING ${_mr} 2>/dev/null || true
+    pre-down iptables -t mangle -D PREROUTING ${_mn} 2>/dev/null || true
+    pre-down ip route flush table ${V_TABLE} 2>/dev/null || true
     post-down ip link del ${_vif} 2>/dev/null || true
 EOF
 }
 
-# vlan_in_net <address>: inside the VLAN's network (NCS_VLAN_ADDRESS/NCS_VLAN_PREFIX)
-vlan_in_net() { [ "$(addr_net_of "$1" "$NCS_VLAN_PREFIX")" = "$(addr_net_of "$NCS_VLAN_ADDRESS" "$NCS_VLAN_PREFIX")" ]; }
+# vlan_in_net <address>: inside the VLAN's network (V_ADDRESS/V_PREFIX)
+vlan_in_net() { [ "$(addr_net_of "$1" "$V_PREFIX")" = "$(addr_net_of "$V_ADDRESS" "$V_PREFIX")" ]; }
 # vlan_net_cidr <address> <prefix> -> the network the address is in, written a.b.c.d/<prefix> (as the kernel names its connected route)
 vlan_net_cidr() {
   awk -v ip="$1" -v pl="$2" 'BEGIN {split(ip, o, "."); v = ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]; b = 2 ^ (32 - pl); v = int(v / b) * b
@@ -1343,19 +1422,30 @@ vlan_file_tenants() {
 vlan_re() { printf '%s' "$1" | sed 's/\./\\./g'; }
 # vlan_route_src <interface> -> the source of the connected route of the VLAN's network on the interface (empty when there is none)
 vlan_route_src() {
-  ip -4 route show 2>/dev/null | awk -v n="$(vlan_net_cidr "$NCS_VLAN_ADDRESS" "$NCS_VLAN_PREFIX")" -v v="$1" \
+  ip -4 route show 2>/dev/null | awk -v n="$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")" -v v="$1" \
     '$1 == n && $2 == "dev" && $3 == v {for (i = 4; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
 }
 vlan_reverse() { awk '{l[NR] = $0} END {for (i = NR; i > 0; i--) print l[i]}'; }
-# vlan_table_ok <interface>: the tenant VLAN's own table sends by its gateway on the interface
+# vlan_table_routes <interface> -> the routes the VLAN's own table holds (without "table"): its default by the gateway, and on the
+# platform services network also the network's own route from its address (it has a source rule, so the network's other hosts are
+# reached directly rather than through the router)
+vlan_table_routes() {
+  echo "default via ${V_GATEWAY} dev $1"
+  [ "$V_KIND" != platform ] || echo "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") dev $1 src ${V_ADDRESS}"
+}
+# vlan_table_ok <interface>: the VLAN's own table sends by its gateway on the interface (and, on the platform services network, reaches its
+# own network from its address)
 vlan_table_ok() {
-  ip -4 route show table "$VLAN_TABLE" 2>/dev/null | awk -v g="$NCS_VLAN_GATEWAY" -v v="$1" '$1 == "default" && $2 == "via" && $3 == g && $4 == "dev" && $5 == v {f = 1} END {exit !f}'
+  ip -4 route show table "$V_TABLE" 2>/dev/null | awk -v g="$V_GATEWAY" -v v="$1" '$1 == "default" && $2 == "via" && $3 == g && $4 == "dev" && $5 == v {f = 1} END {exit !f}' || return 1
+  [ "$V_KIND" = platform ] || return 0
+  ip -4 route show table "$V_TABLE" 2>/dev/null | awk -v n="$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")" -v v="$1" -v a="$V_ADDRESS" \
+    '$1 == n && $2 == "dev" && $3 == v {for (i = 4; i < NF; i++) if ($i == "src" && $(i + 1) == a) f = 1} END {exit !f}'
 }
 # vlan_drop_old_routes <interface> <file of <address>/<prefix> lines>: a connected route of a network those addresses were in, with their
 # prefix, that lingers once the interface has no address left in it (the kernel normally takes it away itself)
 vlan_drop_old_routes() {
   while IFS=/ read -r _oa _oq; do
-    [ -n "$_oa" ] && [ "$_oq" != "$NCS_VLAN_PREFIX" ] || continue
+    [ -n "$_oa" ] && [ "$_oq" != "$V_PREFIX" ] || continue
     _on="$(vlan_net_cidr "$_oa" "$_oq")"
     _still=0
     for _c in $(vlan_live "$1"); do [ "${_c#*/}" = "$_oq" ] && [ "$(vlan_net_cidr "${_c%/*}" "$_oq")" = "$_on" ] && _still=1; done
@@ -1385,43 +1475,68 @@ vlan_intact() {
 }
 
 vlan_inputs_ok() {
-  printf '%s' "${NCS_VLAN_ID:-}" | grep -Eq '^[0-9]{1,4}$' || return 1
-  printf '%s' "${NCS_VLAN_PREFIX:-}" | grep -Eq '^[0-9]{1,2}$' && [ "$NCS_VLAN_PREFIX" -ge 16 ] && [ "$NCS_VLAN_PREFIX" -le 30 ] || return 1
-  addr_is_ipv4 "${NCS_VLAN_ADDRESS:-}" && addr_is_ipv4 "${NCS_VLAN_GATEWAY:-}" || return 1
+  printf '%s' "${V_ID:-}" | grep -Eq '^[0-9]{1,4}$' || return 1
+  # the platform services network: a VLAN id from 2 to 4094 and a private address (as the agent checks them before the scripts run)
+  if [ "$V_KIND" = platform ]; then
+    [ "$V_ID" -ge "$V_ID_MIN" ] && [ "$V_ID" -le 4094 ] && addr_is_private "${V_ADDRESS:-}" || return 1
+  fi
+  printf '%s' "${V_PREFIX:-}" | grep -Eq '^[0-9]{1,2}$' && [ "$V_PREFIX" -ge 16 ] && [ "$V_PREFIX" -le 30 ] || return 1
+  addr_is_ipv4 "${V_ADDRESS:-}" && addr_is_ipv4 "${V_GATEWAY:-}" || return 1
   # one network: the gateway and every tenant address are in the node's own address's network, and none of them is another
-  [ "$NCS_VLAN_GATEWAY" != "$NCS_VLAN_ADDRESS" ] && vlan_in_net "$NCS_VLAN_GATEWAY" || return 1
-  for a in ${NCS_VLAN_TENANT_ADDRESSES:-}; do
-    addr_is_ipv4 "$a" && vlan_in_net "$a" && [ "$a" != "$NCS_VLAN_ADDRESS" ] && [ "$a" != "$NCS_VLAN_GATEWAY" ] || return 1
+  [ "$V_GATEWAY" != "$V_ADDRESS" ] && vlan_in_net "$V_GATEWAY" || return 1
+  for a in $V_TENANTS; do
+    addr_is_ipv4 "$a" && vlan_in_net "$a" && [ "$a" != "$V_ADDRESS" ] && [ "$a" != "$V_GATEWAY" ] || return 1
   done
   return 0
 }
 
-f_ncs_vlan_ok() {
+# vlan_file_other <file>: the file is the other VLAN feature's (the two share the name pattern nuit-cloud-vlan<id>, so the same VLAN id
+# given to both must not let one take the other's file). A file the platform services network's feature did not write is never its own.
+vlan_file_other() {
+  [ -f "$1" ] || return 1
+  if [ "$V_KIND" = platform ]; then ! head -n 1 "$1" | grep -Fq '(ncs_platform_vlan)'; else head -n 1 "$1" | grep -Fq '(ncs_platform_vlan)'; fi
+}
+
+f_ncs_vlan_ok() { vlan_ctx tenant; vlan_ok; }
+f_ncs_vlan_do() { vlan_ctx tenant; vlan_do; }
+f_ncs_platform_vlan_ok() { vlan_ctx platform; vlan_ok; }
+f_ncs_platform_vlan_do() { vlan_ctx platform; vlan_do; }
+
+vlan_ok() {
   vlan_inputs_ok && addr_discover || return 1
   _file="$(p "$(vlan_file)")"
-  _vif="$(vlan_dev "$A_PARENT" "$NCS_VLAN_ID")"
+  ! vlan_file_other "$_file" || return 1
+  _vif="$(vlan_dev "$A_PARENT" "$V_ID")"
   # what this feature writes, or an equivalent configuration made by hand (nuit-cloud/nuit-cloud-servers scripts/server-vlan5.sh): the
   # sub-interface with the node's own address, and every given tenant address named in it. Other tenant lines are the tenant-address
   # task's and are allowed. A working VLAN made by hand is adopted as it is, never rewritten, once it also carries the pod rules.
   grep -Eq "^[[:space:]]*iface[[:space:]]+$_vif[[:space:]]+inet[[:space:]]+static" "$_file" 2>/dev/null || return 1
-  grep -Eq "^[[:space:]]*address[[:space:]]+$(vlan_re "$NCS_VLAN_ADDRESS")/$NCS_VLAN_PREFIX([[:space:]]|$)" "$_file" || return 1
+  grep -Eq "^[[:space:]]*address[[:space:]]+$(vlan_re "$V_ADDRESS")/$V_PREFIX([[:space:]]|$)" "$_file" || return 1
   # every tenant line inside the VLAN's network (the given ones, which must be there, and the task's) has the VLAN's prefix (#197)
-  for a in ${NCS_VLAN_TENANT_ADDRESSES:-}; do grep -v '^[[:space:]]*#' "$_file" | grep -Fq "ip addr add $a/" || return 1; done
+  for a in $V_TENANTS; do grep -v '^[[:space:]]*#' "$_file" | grep -Fq "ip addr add $a/" || return 1; done
   for a in $(vlan_file_tenants "$_file"); do
     vlan_in_net "$a" || continue
-    grep -v '^[[:space:]]*#' "$_file" | grep -Eq "ip addr add $(vlan_re "$a")/$NCS_VLAN_PREFIX([[:space:]]|$)" || return 1
+    grep -v '^[[:space:]]*#' "$_file" | grep -Eq "ip addr add $(vlan_re "$a")/$V_PREFIX([[:space:]]|$)" || return 1
   done
   _have="$(vlan_live "$_vif")"
-  for a in "$NCS_VLAN_ADDRESS" ${NCS_VLAN_TENANT_ADDRESSES:-}; do printf '%s\n' "$_have" | grep -qxF "$a/$NCS_VLAN_PREFIX" || return 1; done
+  for a in "$V_ADDRESS" $V_TENANTS; do printf '%s\n' "$_have" | grep -qxF "$a/$V_PREFIX" || return 1; done
   # nothing in the VLAN's network with another prefix (an address with the prefix the network had before, or the old own address),
   # and the network's connected route is from the node's own address, not a tenant's
-  for c in $_have; do [ "${c#*/}" = "$NCS_VLAN_PREFIX" ] || ! vlan_in_net "${c%/*}" || return 1; done
-  [ "$(vlan_route_src "$_vif")" = "$NCS_VLAN_ADDRESS" ] || return 1
-  # pod routing (nuit-cloud/nuit-cloud#197): every item in place now, and in the file so it comes back at boot
+  for c in $_have; do [ "${c#*/}" = "$V_PREFIX" ] || ! vlan_in_net "${c%/*}" || return 1; done
+  [ "$(vlan_route_src "$_vif")" = "$V_ADDRESS" ] || return 1
+  # pod routing (nuit-cloud/nuit-cloud#197), or the platform services network's mark and source rules: every item in place now, and in
+  # the file so it comes back at boot
   command -v iptables >/dev/null 2>&1 || return 1
-  for _ri in $VLAN_ROUTE_ITEMS; do
+  for _ri in $V_ITEMS; do
     vlan_item_has "$_ri" && vlan_item_persisted "$_ri" "$_file" || return 1
   done
+  if [ "$V_KIND" = platform ]; then
+    # its own table, its marks in place, and no stale rule to its table (a source rule for an address it had before)
+    vlan_table_ok "$_vif" || return 1
+    iptables -t mangle -C PREROUTING $(vlan_mark_rule new "$_vif") 2>/dev/null && iptables -t mangle -C PREROUTING $(vlan_mark_rule restore "$_vif") 2>/dev/null || return 1
+    [ -z "$(psn_stale)" ] || return 1
+    return 0
+  fi
   # no stale pod rule in place (the old "suppress_prefixlength 0" one, an old tenant VLAN network), and none in the file for boot
   [ -z "$(vlan_pod_stale)" ] || return 1
   ! grep -v '^[[:space:]]*#' "$_file" | grep -E "ip rule add .*iif $VLAN_POD_IF .*lookup main" | grep -vFq -e "ip rule add $(vlan_rule_sel p1) " -e "ip rule add $(vlan_rule_sel pv) " || return 1
@@ -1431,8 +1546,12 @@ f_ncs_vlan_ok() {
   return 0
 }
 
-f_ncs_vlan_do() {
-  vlan_inputs_ok || { echo "  the VLAN slice was not given, or is not valid: allocate one in the portal, then apply this profile from there" >&2; return 3; }
+vlan_do() {
+  if ! vlan_inputs_ok; then
+    if [ "$V_KIND" = platform ]; then echo "  the platform services network's address was not given, or is not valid: give the machine one in the portal, then apply this profile from there" >&2
+    else echo "  the VLAN slice was not given, or is not valid: allocate one in the portal, then apply this profile from there" >&2; fi
+    return 3
+  fi
   command -v ifup >/dev/null 2>&1 && [ -f "$(p /etc/network/interfaces)" ] || { echo "  this machine does not use ifupdown: set the VLAN up by hand (nuit-cloud/nuit-cloud-servers scripts/server-vlan5.sh)" >&2; return 3; }
   for m in NetworkManager systemd-networkd; do
     ! systemctl is-active --quiet "$m" 2>/dev/null || { echo "  $m manages the network here; this feature only handles ifupdown" >&2; return 3; }
@@ -1444,11 +1563,12 @@ f_ncs_vlan_do() {
   # the VLAN hangs off the physical interface: when the management address is itself on a VLAN (nuit-cloud/nuit-cloud#197), off that
   # VLAN's parent, beside it. Its interface is <parent>.<id>, or vlan<id> when that would be longer than 15 characters (vlan_ifname).
   printf '%s\n' "$A_PARENT" | grep -Eq '^[a-zA-Z0-9_-]{1,15}$' || { echo "  the interface name $A_PARENT cannot carry a VLAN sub-interface here" >&2; return 3; }
-  vif="$(vlan_dev "$A_PARENT" "$NCS_VLAN_ID")"
+  vif="$(vlan_dev "$A_PARENT" "$V_ID")"
   printf '%s\n' "$vif" | grep -Eq '^[a-zA-Z0-9._-]{1,15}$' || { echo "  odd VLAN interface name $vif: set the VLAN up by hand" >&2; return 3; }
-  [ "$A_IF" != "$vif" ] || { echo "  the machine's default route is on $A_IF, which is the tenant VLAN's own interface: set this up by hand" >&2; return 3; }
+  [ "$A_IF" != "$vif" ] || { echo "  the machine's default route is on $A_IF, which is the $V_NAME's own interface: set this up by hand" >&2; return 3; }
+  ! vlan_file_other "$(p "$(vlan_file)")" || { echo "  $(vlan_file) is not the $V_NAME's (VLAN $V_ID is already the other VLAN feature's, or was set up by hand): nothing was changed" >&2; return 3; }
   printf '%s\n' "$A_IF" | grep -Eq '^[a-zA-Z0-9._-]{1,15}$' || { echo "  odd interface name for the default route: set the VLAN up by hand" >&2; return 3; }
-  vlan_name_free "$vif" "$A_PARENT" "$NCS_VLAN_ID" || { echo "  $vif exists already and is not VLAN $NCS_VLAN_ID on $A_PARENT: set the VLAN up by hand" >&2; return 3; }
+  vlan_name_free "$vif" "$A_PARENT" "$V_ID" || { echo "  $vif exists already and is not VLAN $V_ID on $A_PARENT: set the VLAN up by hand" >&2; return 3; }
   # A VLAN interface that is there with addresses on it is in service (#197): it is never taken down and brought up again, which would
   # drop its tenant addresses and the services on them. It is brought to what is wanted as it runs (the live path below).
   link_was=0; ip link show dev "$vif" >/dev/null 2>&1 && link_was=1
@@ -1463,21 +1583,21 @@ f_ncs_vlan_do() {
     }
   fi
   # the VLAN's own addresses must not already be somewhere else on this machine, with any prefix
-  for a in "$NCS_VLAN_ADDRESS" ${NCS_VLAN_TENANT_ADDRESSES:-}; do
+  for a in "$V_ADDRESS" $V_TENANTS; do
     if ip -4 -o addr show 2>/dev/null | awk -v v="$vif" -v a="$a" '$2 != v {split($4, x, "/"); if (x[1] == a) f = 1} END {exit !f}'; then echo "  $a is already on another interface of this machine: nothing was changed" >&2; return 1; fi
   done
 
   file="$(p "$(vlan_file)")"
   vsys="$(printf '%s' "$vif" | tr . /)"   # sysctl writes a dot in an interface name as a slash
-  pfx="$NCS_VLAN_PREFIX"; own="$NCS_VLAN_ADDRESS"
-  d="$(p "$ADDR_DIR")/vlan"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
+  pfx="$V_PREFIX"; own="$V_ADDRESS"
+  d="$(p "$V_DIR")"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
   addr_snapshot "$d"
   vlan_live "$vif" >"$d/before.vif"
-  ip -4 route show table "$VLAN_TABLE" 2>/dev/null | awk '$1 == "default"' >"$d/before.table"
+  ip -4 route show table "$V_TABLE" 2>/dev/null | awk -v k="$V_KIND" 'k == "platform" || $1 == "default"' >"$d/before.table"
   promote_was="$(cat "$(p "/proc/sys/net/ipv4/conf/$vif/promote_secondaries")" 2>/dev/null || true)"
   printf '%s' "$promote_was" | grep -Eq '^[0-9]$' || promote_was=""
   existing=0; [ -f "$file" ] && { cp -p "$file" "$d/previous"; existing=1; }
-  : >"$d/added.rules"; : >"$d/removed.rules"; : >"$d/removed.mangle"; : >"$d/added.addrs"; : >"$d/meant"; : >"$d/reprefix"; : >"$d/stale"
+  : >"$d/added.rules"; : >"$d/removed.rules"; : >"$d/removed.mangle"; : >"$d/added.mangle"; : >"$d/table.routes"; : >"$d/added.addrs"; : >"$d/meant"; : >"$d/reprefix"; : >"$d/stale"
   # On a VLAN in service, what changes is worked out before anything does (#197). The addresses kept are the node's own, the given
   # tenant addresses and the file's tenant lines (the tenant-address task's); one of them on the interface with another prefix is moved
   # to the VLAN's prefix (reprefix). The old own address (the file's address line, else the interface's first address), unless it is
@@ -1485,7 +1605,7 @@ f_ncs_vlan_do() {
   # Both lists run secondaries first, so a network's primary is the last of it to go.
   old="$(vlan_stanza_address "$file" "$vif")"; [ -n "$old" ] || old="$(head -n 1 "$d/before.vif")"; old="${old%/*}"
   addr_is_ipv4 "$old" || old=""
-  keep=" $own ${NCS_VLAN_TENANT_ADDRESSES:-} $(vlan_file_tenants "$file" | tr '\n' ' ') "
+  keep=" $own $V_TENANTS $(vlan_file_tenants "$file" | tr '\n' ' ') "
   if [ "$live" = 1 ]; then
     vlan_reverse <"$d/before.vif" | while IFS=/ read -r a q; do
       case "$keep" in *" $a "*) [ "$q" = "$pfx" ] || ! vlan_in_net "$a" || echo "$a/$q" >>"$d/reprefix"; continue ;; esac
@@ -1502,12 +1622,12 @@ f_ncs_vlan_do() {
   else
     undo_link="ifdown --force $vif 2>/dev/null"
   fi
-  undo_items="$(for i in $VLAN_ROUTE_ITEMS; do printf '    %s) %s 2>/dev/null ;;\n' "$i" "$(vlan_item_undo "$i")"; done)"
+  undo_items="$(for i in $V_ITEMS; do printf '    %s) %s 2>/dev/null ;;\n' "$i" "$(vlan_item_undo "$i")"; done)"
   cat >"$d/rollback.sh" <<ROLLBACK
 #!/bin/sh
-# Take the tenant VLAN change off the machine again. Run by the safety timer, or at once if the change could not be proved to work.
+# Take the $V_NAME change off the machine again. Run by the safety timer, or at once if the change could not be proved to work.
 PATH="\$PATH:/usr/local/sbin:/usr/sbin:/sbin"
-echo "nuit-cloud: undoing the tenant VLAN change"
+echo "nuit-cloud: undoing the $V_NAME change"
 $undo_link
 if [ "$existing" = 1 ]; then cp -p "$d/previous" "$file"; else rm -f "$file"; fi
 [ "$live" = 1 ] || [ "$link_was" = 1 ] || ip link del $vif 2>/dev/null
@@ -1517,7 +1637,8 @@ if [ "$live" = 1 ]; then while read -r cidr; do ip addr add "\$cidr" dev $vif 2>
 # mangle rules with the old management mark (#205) in the order they were found; then the routing items this run added go (the ones
 # that were there before stay)
 set -f; while IFS= read -r spec; do ip rule add \$spec 2>/dev/null; done <"$d/removed.rules"
-while IFS= read -r spec; do iptables -t mangle -A PREROUTING \$spec 2>/dev/null; done <"$d/removed.mangle"; set +f
+while IFS= read -r spec; do iptables -t mangle -A PREROUTING \$spec 2>/dev/null; done <"$d/removed.mangle"
+while IFS= read -r spec; do iptables -t mangle -D PREROUTING \$spec 2>/dev/null; done <"$d/added.mangle"; set +f
 while read -r n; do
   case "\$n" in
 $undo_items
@@ -1528,15 +1649,16 @@ awk '{l[NR] = \$0} END {for (i = NR; i > 0; i--) print l[i]}' "$d/added.addrs" |
 if [ -f "$d/before.addrs" ]; then while read -r ifc cidr; do ip addr add "\$cidr" dev "\$ifc" 2>/dev/null; done <"$d/before.addrs"; fi
 if [ -f "$d/before.routes" ]; then while IFS= read -r line; do ip route replace \$line 2>/dev/null; done <"$d/before.routes"; fi
 if [ "$live" = 1 ]; then
-  if [ -s "$d/before.table" ]; then while IFS= read -r line; do ip route replace \$line table $VLAN_TABLE 2>/dev/null; done <"$d/before.table"
-  elif [ -f "$d/table.added" ]; then ip route del default table $VLAN_TABLE 2>/dev/null; fi
+  # the VLAN's own table: the routes this run put there that were not there before go, and what was there comes back
+  if [ -f "$d/table.added" ]; then while IFS= read -r line; do grep -qxF "\$line" "$d/before.table" || ip route del \$line table $V_TABLE 2>/dev/null; done <"$d/table.routes"; fi
+  if [ -s "$d/before.table" ]; then while IFS= read -r line; do ip route replace \$line table $V_TABLE 2>/dev/null; done <"$d/before.table"; fi
   [ -z "$promote_was" ] || sysctl -qw net.ipv4.conf.$vsys.promote_secondaries=$promote_was >/dev/null 2>&1
 fi
 rm -f "$d/armed"
 exit 0
 ROLLBACK
   chmod 700 "$d/rollback.sh"
-  systemd-run --quiet --unit=nuit-cloud-vlan-rollback --collect --on-active="${ADDR_ROLLBACK_SECONDS}s" /bin/sh "$d/rollback.sh" || { echo "  could not arm the safety timer; nothing was changed" >&2; return 1; }
+  systemd-run --quiet --unit="$V_UNIT" --collect --on-active="${ADDR_ROLLBACK_SECONDS}s" /bin/sh "$d/rollback.sh" || { echo "  could not arm the safety timer; nothing was changed" >&2; return 1; }
   : >"$d/armed"
 
   mkdir -p "$(dirname "$file")"
@@ -1551,7 +1673,7 @@ ROLLBACK
     # route; and removing a primary removes its secondaries with it unless promote_secondaries is on.
     sysctl -qw "net.ipv4.conf.$vsys.promote_secondaries=1" >/dev/null 2>&1 || true
     # 1. the node's own address with the VLAN's prefix, first (the primary of the network), then every tenant address with it
-    for a in "$own" ${NCS_VLAN_TENANT_ADDRESSES:-} $(sed 's#/.*##' "$d/reprefix"); do
+    for a in "$own" $V_TENANTS $(sed 's#/.*##' "$d/reprefix"); do
       vlan_live "$vif" | grep -qxF "$a/$pfx" && continue
       if ! ip addr add "$a/$pfx" dev "$vif"; then sh "$d/rollback.sh"; echo "  could not add $a/$pfx to $vif, so the change was taken away" >&2; return 1; fi
       echo "$a/$pfx" >>"$d/added.addrs"
@@ -1568,12 +1690,25 @@ ROLLBACK
       if ! ip addr del "$c" dev "$vif"; then sh "$d/rollback.sh"; echo "  could not remove $c from $vif, so the change was taken away" >&2; return 1; fi
     done <"$d/reprefix"
     vlan_drop_old_routes "$vif" "$d/reprefix"
-    # 4. the tenant VLAN's own table still sends by its gateway
+    # 4. the VLAN's own table still sends by its gateway (and on the platform services network reaches its own network from its address)
     if ! vlan_table_ok "$vif"; then
-      if ! ip route replace default via "$NCS_VLAN_GATEWAY" dev "$vif" table "$VLAN_TABLE"; then
-        sh "$d/rollback.sh"; echo "  could not route table $VLAN_TABLE by $NCS_VLAN_GATEWAY, so the change was taken away" >&2; return 1
-      fi
-      : >"$d/table.added"
+      : >"$d/table.added"; vlan_table_routes "$vif" >"$d/table.routes"
+      # shellcheck disable=SC2086 # a route's words are split on purpose
+      while IFS= read -r _rt; do
+        if ! ip route replace $_rt table "$V_TABLE"; then
+          sh "$d/rollback.sh"; echo "  could not route table $V_TABLE by $V_GATEWAY, so the change was taken away" >&2; return 1
+        fi
+      done <"$d/table.routes"
+    fi
+    # 4b. the platform services network's marks (its file's post-up lines add them at ifup; here the VLAN was up already)
+    if [ "$V_KIND" = platform ]; then
+      for _mk in new restore; do
+        _spec="$(vlan_mark_rule "$_mk" "$vif")"
+        # shellcheck disable=SC2086
+        iptables -t mangle -C PREROUTING $_spec 2>/dev/null && continue
+        if ! iptables -t mangle -A PREROUTING $_spec; then sh "$d/rollback.sh"; echo "  could not add the mark $V_MARK for $vif, so the change was taken away" >&2; return 1; fi
+        printf '%s\n' "$_spec" >>"$d/added.mangle"
+      done
     fi
   elif ! ifup "$vif" >"$d/ifup.out" 2>&1; then
     sh "$d/rollback.sh"
@@ -1584,7 +1719,8 @@ ROLLBACK
   # anything still missing is added now (a rule by its selector, so one there already, whatever its priority, is not doubled)
   if ! vlan_route_ensure "$d/added.rules"; then
     sh "$d/rollback.sh"
-    echo "  could not add the pod routing rules (iif $VLAN_POD_IF), so the machine was put back" >&2
+    if [ "$V_KIND" = platform ]; then echo "  could not add the rules to table $V_TABLE (mark $V_MARK, from $V_ADDRESS), so the machine was put back" >&2
+    else echo "  could not add the pod routing rules (iif $VLAN_POD_IF), so the machine was put back" >&2; fi
     return 1
   fi
   # then the stale rules go (the old "suppress_prefixlength 0" rule that let pods use every route of the main table, a tenant VLAN
@@ -1592,7 +1728,8 @@ ROLLBACK
   # without a route
   if ! vlan_route_prune "$d/removed.rules" "$d/meant" "$d/removed.mangle"; then
     sh "$d/rollback.sh"
-    echo "  could not remove the stale routing rules (iif $VLAN_POD_IF lookup main, mark $VLAN_OLD_MGMT_MARK), so the machine was put back" >&2
+    if [ "$V_KIND" = platform ]; then echo "  could not remove the stale rules to table $V_TABLE, so the machine was put back" >&2
+    else echo "  could not remove the stale routing rules (iif $VLAN_POD_IF lookup main, mark $VLAN_OLD_MGMT_MARK), so the machine was put back" >&2; fi
     return 1
   fi
 
@@ -1628,15 +1765,15 @@ ROLLBACK
       return 1
     fi
   fi
-  systemctl stop nuit-cloud-vlan-rollback.timer >/dev/null 2>&1 || true
+  systemctl stop "$V_UNIT.timer" >/dev/null 2>&1 || true
   rm -f "$d/armed"
   if [ "$live" = 1 ]; then
-    echo "  $vif was up already and was left up; added as it runs: $(wc -l <"$d/added.rules" | tr -d ' ') pod routing item(s) (stale rules removed: $(wc -l <"$d/removed.rules" | tr -d ' ') policy, $(wc -l <"$d/removed.mangle" | tr -d ' ') mangle), $(wc -l <"$d/added.addrs" | tr -d ' ') address(es) with /$pfx; moved to /$pfx: $(wc -l <"$d/reprefix" | tr -d ' '); removed: $( [ -s "$d/stale" ] && tr '\n' ' ' <"$d/stale" | sed 's/ $//' || echo nothing)"
+    echo "  $vif was up already and was left up; added as it runs: $(wc -l <"$d/added.rules" | tr -d ' ') $( [ "$V_KIND" = platform ] && echo "routing" || echo "pod routing") item(s) (stale rules removed: $(wc -l <"$d/removed.rules" | tr -d ' ') policy, $(wc -l <"$d/removed.mangle" | tr -d ' ') mangle), $(wc -l <"$d/added.addrs" | tr -d ' ') address(es) with /$pfx; moved to /$pfx: $(wc -l <"$d/reprefix" | tr -d ' '); removed: $( [ -s "$d/stale" ] && tr '\n' ' ' <"$d/stale" | sed 's/ $//' || echo nothing)"
   fi
-  if ping -c 2 -W 2 -I "$vif" "$NCS_VLAN_GATEWAY" >/dev/null 2>&1; then
-    echo "  $vif carries $NCS_VLAN_ADDRESS/$pfx and the tenant addresses; the VLAN gateway $NCS_VLAN_GATEWAY answers"
+  if ping -c 2 -W 2 -I "$vif" "$V_GATEWAY" >/dev/null 2>&1; then
+    echo "  $vif carries $V_ADDRESS/$pfx$V_CARRIES; the VLAN gateway $V_GATEWAY answers"
   else
-    echo "  $vif carries $NCS_VLAN_ADDRESS/$pfx and the tenant addresses. Note: the VLAN gateway $NCS_VLAN_GATEWAY did not answer yet; the VLAN is assumed to reach this port, so this is left in place"
+    echo "  $vif carries $V_ADDRESS/$pfx$V_CARRIES. Note: the VLAN gateway $V_GATEWAY did not answer yet; the VLAN is assumed to reach this port, so this is left in place"
   fi
 }
 

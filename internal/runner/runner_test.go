@@ -593,6 +593,70 @@ func TestAVLANSliceWithNoTenantAddressesReachesTheScriptsAsAnEmptyList(t *testin
 	}
 }
 
+// The platform services network (nuit-cloud/nuit-cloud#251): 10.32.0.0/24 on VLAN 32, the tower at 10.32.0.12. The four values reach the
+// scripts as NCS_PSN_*, checked as the tenant VLAN's slice is, and the profile runs only with them.
+func TestThePlatformNetworkReachesTheScriptsAndBadPartsAreRefused(t *testing.T) {
+	good := func() map[string]any {
+		return map[string]any{"id": float64(32), "address": "10.32.0.12", "prefix": float64(24), "gateway": "10.32.0.1"}
+	}
+	for _, name := range []string{"profile-apply", "profile-check"} {
+		f := &fakeProfiles{res: profiles.Result{Features: []profiles.Feature{{Name: "ncs_platform_vlan", Status: "applied"}}}}
+		r := withProfiles(f)
+		r.PlatformURL = "https://agent.example"
+		task := &taskverify.Task{Name: name, TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-cloud-platform-network", "platformNetwork": good()}}
+		if rep := r.Run(context.Background(), task); rep.Status != "done" || strings.Join(f.env, "|") != "NCS_PSN_ID=32|NCS_PSN_ADDRESS=10.32.0.12|NCS_PSN_PREFIX=24|NCS_PSN_GATEWAY=10.32.0.1|NCS_PLATFORM_URL=https://agent.example" {
+			t.Errorf("%s: %+v env=%v", name, rep, f.env)
+		}
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"id 1":                func(m map[string]any) { m["id"] = float64(1) },
+		"id 0":                func(m map[string]any) { m["id"] = float64(0) },
+		"id 4095":             func(m map[string]any) { m["id"] = float64(4095) },
+		"id not whole":        func(m map[string]any) { m["id"] = 32.5 },
+		"id as text":          func(m map[string]any) { m["id"] = "32" },
+		"id missing":          func(m map[string]any) { delete(m, "id") },
+		"prefix 8":            func(m map[string]any) { m["prefix"] = float64(8) },
+		"prefix 31":           func(m map[string]any) { m["prefix"] = float64(31) },
+		"prefix missing":      func(m map[string]any) { delete(m, "prefix") },
+		"address hostile":     func(m map[string]any) { m["address"] = "10.32.0.12; reboot" },
+		"address newline":     func(m map[string]any) { m["address"] = "10.32.0.12\nNCS_PSN_ID=5" },
+		"address public":      func(m map[string]any) { m["address"] = "8.8.8.12"; m["gateway"] = "8.8.8.1" },
+		"address 172.32":      func(m map[string]any) { m["address"] = "172.32.0.12"; m["gateway"] = "172.32.0.1" },
+		"address IPv6":        func(m map[string]any) { m["address"] = "fd00::12" },
+		"address network":     func(m map[string]any) { m["address"] = "10.32.0.0" },
+		"address broadcast":   func(m map[string]any) { m["address"] = "10.32.0.255" },
+		"address missing":     func(m map[string]any) { delete(m, "address") },
+		"gateway outside":     func(m map[string]any) { m["gateway"] = "10.33.0.1" },
+		"gateway is address":  func(m map[string]any) { m["gateway"] = "10.32.0.12" },
+		"gateway broadcast":   func(m map[string]any) { m["gateway"] = "10.32.0.255" },
+		"gateway not an IP":   func(m map[string]any) { m["gateway"] = "router" },
+		"gateway missing":     func(m map[string]any) { delete(m, "gateway") },
+		"another key":         func(m map[string]any) { m["tenantAddresses"] = []any{"10.32.0.20"} },
+		"address outside /24": func(m map[string]any) { m["gateway"] = "10.32.1.1" },
+	} {
+		v := good()
+		mutate(v)
+		f := &fakeProfiles{}
+		task := &taskverify.Task{Name: "profile-apply", TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-cloud-platform-network", "platformNetwork": v}}
+		if rep := withProfiles(f).Run(context.Background(), task); rep.Status != "failed" || len(f.calls) != 0 {
+			t.Errorf("%s: %+v calls=%v", name, rep, f.calls)
+		}
+	}
+	// the profile does not run without the network, or with it as anything but an object; and the network goes with that profile only
+	for name, params := range map[string]map[string]any{
+		"absent":          {"profile": "nuit-cloud-platform-network"},
+		"null":            {"profile": "nuit-cloud-platform-network", "platformNetwork": nil},
+		"a list":          {"profile": "nuit-cloud-platform-network", "platformNetwork": []any{good()}},
+		"another profile": {"profile": "nuit-cloud-vlan", "platformNetwork": good()},
+	} {
+		f := &fakeProfiles{}
+		task := &taskverify.Task{Name: "profile-check", TimeoutSeconds: 30, Params: params}
+		if rep := withProfiles(f).Run(context.Background(), task); rep.Status != "failed" || len(f.calls) != 0 {
+			t.Errorf("%s: %+v calls=%v", name, rep, f.calls)
+		}
+	}
+}
+
 func TestTheKeysThePlatformNamesReachTheScriptsAndBadOnesAreRefused(t *testing.T) {
 	fp := "SHA256:" + strings.Repeat("A", 43)
 	f := &fakeProfiles{}

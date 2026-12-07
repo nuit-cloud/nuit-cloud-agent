@@ -264,6 +264,17 @@ func (r Runner) profile(ctx context.Context, task *taskverify.Task) client.Repor
 		}
 		env = append(env, vlanEnv...)
 	}
+	if raw, ok := task.Params["platformNetwork"]; ok || name == platformNetworkProfile {
+		if name != platformNetworkProfile {
+			return client.Report{Status: "failed", ExitCode: &one, Output: "platformNetwork belongs to the " + platformNetworkProfile + " profile only"}
+		}
+		m, _ := raw.(map[string]any)
+		psnEnv, err := platformNetworkEnvironment(m, r.PlatformURL)
+		if err != nil {
+			return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+		}
+		env = append(env, psnEnv...)
+	}
 	if raw, ok := task.Params["runtime"].(map[string]any); ok && apply {
 		if r.Runtime == nil {
 			return client.Report{Status: "failed", ExitCode: &one, Output: "this agent cannot install the runtime"}
@@ -352,6 +363,9 @@ func (r Runner) profile(ctx context.Context, task *taskverify.Task) client.Repor
 func stringParam(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 
 const controlPlaneProfile = "nuit-cloud-control-plane"
+
+// platformNetworkProfile puts a machine on the platform services network (nuit-cloud/nuit-cloud#251); it runs only with platformNetwork.
+const platformNetworkProfile = "nuit-cloud-platform-network"
 
 // ControlPlaneProvisioner reads the platform's services configuration and, for an apply, writes it to root-only files
 // (controlplane.Provisioner; injectable so tests touch no real machine). It returns the non-secret environment for the scripts and a
@@ -812,6 +826,78 @@ func vlanEnvironment(raw map[string]any, platformURL string) ([]string, error) {
 		}
 	}
 	return []string{"NCS_VLAN_ID=" + id, "NCS_VLAN_PREFIX=" + prefix, "NCS_VLAN_ADDRESS=" + addr, "NCS_VLAN_GATEWAY=" + gateway, "NCS_VLAN_TENANT_ADDRESSES=" + strings.Join(tenants, " "), "NCS_PLATFORM_URL=" + platformURL}, nil
+}
+
+// platformNetworkEnvironment turns the signed platform services network (`platformNetwork` of the nuit-cloud-platform-network profile,
+// nuit-cloud/nuit-cloud#251) into what the ncs_platform_vlan feature reads, checked as the tenant VLAN's slice is: exactly {id, address,
+// prefix, gateway}; id a whole number from 2 to 4094, prefix from 16 to 30; address a private IPv4 address (10/8, 172.16/12, 192.168/16)
+// that is a host of its network; gateway another host of that network.
+func platformNetworkEnvironment(raw map[string]any, platformURL string) ([]string, error) {
+	if raw == nil {
+		return nil, errors.New("the " + platformNetworkProfile + " profile needs platformNetwork: {id, address, prefix, gateway}")
+	}
+	for k := range raw {
+		switch k {
+		case "id", "address", "prefix", "gateway":
+		default:
+			return nil, fmt.Errorf("platformNetwork has a key it should not (%q)", k)
+		}
+	}
+	number := func(k string, lo, hi float64) (int, error) {
+		f, ok := raw[k].(float64)
+		if !ok || f != float64(int(f)) || f < lo || f > hi {
+			return 0, fmt.Errorf("the platform services network's %s is not a whole number from %v to %v", k, lo, hi)
+		}
+		return int(f), nil
+	}
+	address := func(what string, v any) (netip.Addr, error) {
+		s, _ := v.(string)
+		a, err := netip.ParseAddr(s)
+		if !ipv4.MatchString(s) || err != nil || !a.Is4() {
+			return netip.Addr{}, fmt.Errorf("the platform services network's %s %q is not an IPv4 address", what, s)
+		}
+		return a, nil
+	}
+	id, err := number("id", 2, 4094)
+	if err != nil {
+		return nil, err
+	}
+	prefix, err := number("prefix", 16, 30)
+	if err != nil {
+		return nil, err
+	}
+	addr, err := address("address", raw["address"])
+	if err != nil {
+		return nil, err
+	}
+	gateway, err := address("gateway", raw["gateway"])
+	if err != nil {
+		return nil, err
+	}
+	if !addr.IsPrivate() {
+		return nil, fmt.Errorf("the platform services network's address %s is not a private address", addr)
+	}
+	network := netip.PrefixFrom(addr, prefix).Masked()
+	host := func(what string, a netip.Addr) error {
+		if !network.Contains(a) {
+			return fmt.Errorf("the platform services network's %s %s is not in its network %s", what, a, network)
+		}
+		if a == network.Addr() || a == lastOf(network) {
+			return fmt.Errorf("the platform services network's %s %s is the network or broadcast address of %s", what, a, network)
+		}
+		return nil
+	}
+	if err := host("address", addr); err != nil {
+		return nil, err
+	}
+	if err := host("gateway", gateway); err != nil {
+		return nil, err
+	}
+	if gateway == addr {
+		return nil, errors.New("the platform services network's address is its gateway's")
+	}
+	return []string{"NCS_PSN_ID=" + strconv.Itoa(id), "NCS_PSN_ADDRESS=" + addr.String(), "NCS_PSN_PREFIX=" + strconv.Itoa(prefix),
+		"NCS_PSN_GATEWAY=" + gateway.String(), "NCS_PLATFORM_URL=" + platformURL}, nil
 }
 
 var sshFingerprint = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`)

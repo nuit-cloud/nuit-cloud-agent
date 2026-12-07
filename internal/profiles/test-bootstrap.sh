@@ -418,7 +418,9 @@ mv "$tmp/bin/ip" "$tmp/bin/ip-base"
 # them is still on the machine, with some prefix, and writes to $STATE/gaps when one is not.
 cat >"$tmp/bin/netmodel" <<'NETMODEL'
 #!/bin/sh
-A="$STATE/ip-addrs"; R="$STATE/ip-routes"; T="$STATE/ip-t105"; touch "$R" "$T"
+A="$STATE/ip-addrs"; R="$STATE/ip-routes"; touch "$R"
+# a route in a table of its own is kept in $STATE/ip-t<table> (105 the tenant VLAN's, 132 the platform services network's)
+tb="$(echo " $* " | sed -n 's/.* table \([0-9][0-9]*\) .*/\1/p')"; T="$STATE/ip-t${tb:-105}"; touch "$T"
 net() { awk -v ip="${1%/*}" -v pl="${1#*/}" 'BEGIN {split(ip, o, "."); v = ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]; b = 2 ^ (32 - pl); v = int(v / b) * b
   printf "%d.%d.%d.%d/%d\n", int(v / 16777216) % 256, int(v / 65536) % 256, int(v / 256) % 256, v % 256, pl}'; }
 in_net() { while read -r d c; do [ "$d" = "$1" ] && [ "$(net "$c")" = "$2" ] && echo "$c"; done <"$A"; }
@@ -444,11 +446,11 @@ case "$op" in
     if [ -z "$next" ]; then drop_route "$n" "$dev"; elif [ "$(route_src "$n" "$dev")" = "${c%/*}" ]; then set_route "$n" "$dev" "${next%/*}"; fi ;;
   route-replace)
     case " $* " in
-      *" table 105 "*) l="$(echo "$*" | sed 's/ table 105//')"; awk -v d="$1" '$1 != d' "$T" >"$T.new"; echo "$l" >>"$T.new"; mv "$T.new" "$T" ;;
+      *" table "*) l="$(echo "$*" | sed 's/ table [0-9]*//')"; awk -v d="$1" '$1 != d' "$T" >"$T.new"; echo "$l" >>"$T.new"; mv "$T.new" "$T" ;;
       *) drop_route "$1" "$3"; echo "$*" >>"$R" ;;
     esac ;;
   route-del)
-    case " $* " in *" table 105 "*) awk -v d="$1" '$1 != d' "$T" >"$T.new"; mv "$T.new" "$T" ;; *) drop_route "$1" "$3" ;; esac ;;
+    case " $* " in *" table "*) awk -v d="$1" '$1 != d' "$T" >"$T.new"; mv "$T.new" "$T" ;; *) drop_route "$1" "$3" ;; esac ;;
 esac
 if [ -f "$STATE/watch" ]; then
   for w in $(cat "$STATE/watch"); do awk -v w="$w" '{split($2, x, "/"); if (x[1] == w) f = 1} END {exit !f}' "$A" || echo "$w missing after $op $*" >>"$STATE/gaps"; done
@@ -458,7 +460,7 @@ chmod +x "$tmp/bin/netmodel"
 cat >"$tmp/bin/ip" <<'IPSTUB'
 #!/bin/sh
 case "$*" in
-  "-4 route show table 105") cat "$STATE/ip-t105" 2>/dev/null; exit 0 ;;
+  "-4 route show table "*) cat "$STATE/ip-t$5" 2>/dev/null; exit 0 ;;
 esac
 if [ -e "$STATE/model" ]; then
   case "$1 ${2:-}" in
@@ -475,10 +477,10 @@ case "$1 ${2:-}" in
   "rule add")
     echo "ip $*" >>"$CALLS"; shift 2; r="$*"; pr="${r##* priority }"; sel="${r% priority *}"
     grep -Fqx ocisaas0 "$STATE/ip-links" || sel="$(printf '%s\n' "$sel" | sed 's/iif ocisaas0 /iif ocisaas0 [detached] /')"
-    printf '%s:\tfrom all %s\n' "$pr" "$sel" >>"$STATE/ip-rules" ;;
+    case "$sel" in "from "*) printf '%s:\t%s\n' "$pr" "$sel" ;; *) printf '%s:\tfrom all %s\n' "$pr" "$sel" ;; esac >>"$STATE/ip-rules" ;;
   "rule del")
-    echo "ip $*" >>"$CALLS"; shift 2; r="$*"; sel="${r% priority *}"
-    awk -v s="from all $sel" '{ l = $0; sub(/ \[detached\]/, "", l); sub(/^[0-9]+:\t/, "", l); if (!gone && l == s) { gone = 1; next } print }' "$STATE/ip-rules" >"$STATE/ip-rules.new"
+    echo "ip $*" >>"$CALLS"; shift 2; r="$*"; sel="${r% priority *}"; case "$sel" in "from "*) ;; *) sel="from all $sel" ;; esac
+    awk -v s="$sel" '{ l = $0; sub(/ \[detached\]/, "", l); sub(/^[0-9]+:\t/, "", l); if (!gone && l == s) { gone = 1; next } print }' "$STATE/ip-rules" >"$STATE/ip-rules.new"
     mv "$STATE/ip-rules.new" "$STATE/ip-rules" ;;
   *) exec "$(dirname "$0")/ip-base" "$@" ;;
 esac
@@ -535,8 +537,10 @@ route_of() {
         if (T[i] ~ /--restore-mark/ && cm != "" && m == cm && ((!neg && ifc == "ocisaas0") || (neg && ifc != "ocisaas0"))) fw = cm }
       for (i = 1; i <= np; i++) for (j = i + 1; j <= np; j++) if (P[j] < P[i]) { t = P[i]; P[i] = P[j]; P[j] = t }
       for (i = 1; i <= np; i++) { k = split(R[P[i]], w, " "); iif = ""; fm = ""; tb = ""; sup = 0; to = ""
-        for (j = 1; j <= k; j++) { if (w[j] == "iif") iif = w[j + 1]; if (w[j] == "fwmark") fm = w[j + 1]; if (w[j] == "lookup") tb = w[j + 1]; if (w[j] == "suppress_prefixlength") sup = 1; if (w[j] == "to") to = w[j + 1] }
+        fr = ""
+        for (j = 1; j <= k; j++) { if (w[j] == "iif") iif = w[j + 1]; if (w[j] == "fwmark") fm = w[j + 1]; if (w[j] == "lookup") tb = w[j + 1]; if (w[j] == "suppress_prefixlength") sup = 1; if (w[j] == "to") to = w[j + 1]; if (w[j] == "from" && w[j + 1] != "all") fr = w[j + 1] }
         if (iif != "" && iif != "ocisaas0") continue
+        if (fr != "") continue
         if (fm != "" && fm != fw) continue
         if (to != "" && (dst == "" || !inside(dst, to))) continue
         if (tb == "local" || tb == "default" || (tb == "main" && sup && dst == "")) continue
@@ -739,11 +743,17 @@ cat >"$tmp/bin/ifup" <<'IFUP'
 #!/bin/sh
 echo "ifup $*" >>"$CALLS"; [ -e "$STATE/ifup-fail" ] && { echo "ifup: boom" >&2; exit 1; }
 case "$1" in -*) exit 0 ;; esac
-f="$ROOT/etc/network/interfaces.d/nuit-cloud-vlan5"
+# the file that defines the interface (the tenant VLAN's nuit-cloud-vlan5, or the platform services network's nuit-cloud-vlan32)
+f="$(grep -l "^iface $1 inet static" "$ROOT"/etc/network/interfaces.d/nuit-cloud-vlan* | head -n 1)"
 grep -q 'promote_secondaries=1' "$f" && { mkdir -p "$ROOT/proc/sys/net/ipv4/conf/$1"; echo 1 >"$ROOT/proc/sys/net/ipv4/conf/$1/promote_secondaries"; }
 for c in $(awk '$1 == "address" {print $2}' "$f") $(grep -v '^[[:space:]]*#' "$f" | sed -n 's/.*ip addr add \([0-9.]*\/[0-9]*\) .*/\1/p'); do netmodel add "$c" "$1" 2>/dev/null; done
-sed -n 's/.*post-up ip route replace \(default via [0-9.]* dev [^ ]*\) table 105.*/\1/p' "$f" >"$STATE/ip-t105"
-printf "%s\n" "-i $1 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x5" "! -i $1 -m connmark --mark 0x5 -j CONNMARK --restore-mark" >>"$STATE/iptables"
+# each table the file routes by gets the routes it names; the mangle rules it adds are added
+for t in $(sed -n 's/.*post-up ip route replace .* table \([0-9]*\)$/\1/p' "$f" | sort -u); do
+  sed -n "s/.*post-up ip route replace \(.*\) table $t\$/\1/p" "$f" >"$STATE/ip-t$t"
+done
+sed -n 's/.*post-up iptables -t mangle -C PREROUTING .* || iptables -t mangle -A PREROUTING \(.*\)$/\1/p' "$f" | while IFS= read -r m; do
+  touch "$STATE/iptables"; grep -Fqx -- "$m" "$STATE/iptables" || printf '%s\n' "$m" >>"$STATE/iptables"
+done
 IFUP
 chmod +x "$tmp/bin/ifup"
 stub ifdown 'echo "ifdown $*" >>"$CALLS"; grep -v "^$2 " "$STATE/ip-addrs" >"$STATE/ip-addrs.new"; mv "$STATE/ip-addrs.new" "$STATE/ip-addrs"'
@@ -1238,6 +1248,104 @@ for bad_slice in "TENANTS=10.21.0.3" "TENANTS=10.20.255.18" "OWN=10.21.255.18" "
 done
 ok "ncs_vlan: a slice that is not one network (a tenant address or gateway outside it, the own address also a tenant, a prefix outside 16-30) changes nothing"
 rm -f "$STATE/watch" "$STATE/gaps"
+
+# 10d. ncs_platform_vlan (nuit-cloud/nuit-cloud#251): the platform services network on its own VLAN (32), beside the tenant VLAN, with
+#      its own file, table 132, mark 0x20, source rule, rollback unit and state, and no pod rules. Neither feature's pruning touches the
+#      other's rules.
+psn_run() { env NCS_PSN_ID="${PSN_ID-32}" NCS_PSN_ADDRESS="${PSN_ADDR-10.32.0.12}" NCS_PSN_PREFIX="${PSN_PFX-24}" NCS_PSN_GATEWAY="${PSN_GW-10.32.0.1}" NCS_PLATFORM_URL=https://agent.example sh "$here/bootstrap.sh" nuit-cloud-platform-network ${1:+"$1"}; }
+pf="$ROOT/etc/network/interfaces.d/nuit-cloud-vlan32"
+rule_set() { sed 's/^[0-9]*:[[:space:]]*//' "$STATE/ip-rules" | sort; }
+psn_rules() { grep -c 'lookup 132' "$STATE/ip-rules" || true; }
+# a machine with the tenant VLAN applied (eth0.5, its pod rules and table 105), and no platform services network yet
+vlan_net; vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "the tenant VLAN under the platform services network"; }
+rm -f "$pf" "$STATE/ip-t132"; : >"$CALLS"
+tenant_rules="$(grep -v 'lookup 132' "$STATE/ip-rules" | sed 's/^[0-9]*:[[:space:]]*//' | sort)"; tenant_ipt="$(grep -v '0x20' "$STATE/iptables")"; tenant_t105="$(cat "$STATE/ip-t105")"
+psn_run --check >"$tmp/out" 2>&1 && bad "a machine without the platform services network passed the check"
+grep -q 'DRIFT   ncs_platform_vlan' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_platform_vlan: --check reports it missing and changes nothing" || { cat "$tmp/out"; cat "$CALLS"; bad "psn check"; }
+psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn apply"; }
+grep -q 'done    ncs_platform_vlan' "$tmp/out" && grep -q '^# Managed by the nuit-cloud agent (ncs_platform_vlan)' "$pf" && grep -qx 'iface eth0.32 inet static' "$pf" && grep -qx '    address 10.32.0.12/24' "$pf" \
+  && grep -qxF '    pre-up ip link show eth0.32 >/dev/null 2>&1 || ip link add link eth0 name eth0.32 type vlan id 32' "$pf" \
+  && grep -qxF '    post-up sysctl -qw net.ipv4.conf.eth0/32.rp_filter=2' "$pf" \
+  && grep -qxF '    post-up ip route replace default via 10.32.0.1 dev eth0.32 table 132' "$pf" && grep -qxF '    post-up ip route replace 10.32.0.0/24 dev eth0.32 src 10.32.0.12 table 132' "$pf" \
+  && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from all fwmark 0x20 lookup 132' || ip rule add fwmark 0x20 lookup 132 priority 1032" "$pf" \
+  && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from 10\.32\.0\.12 lookup 132' || ip rule add from 10.32.0.12 lookup 132 priority 1033" "$pf" \
+  && grep -qxF '    post-up iptables -t mangle -C PREROUTING -i eth0.32 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x20 2>/dev/null || iptables -t mangle -A PREROUTING -i eth0.32 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x20' "$pf" \
+  && grep -qxF '    post-up iptables -t mangle -C PREROUTING ! -i eth0.32 -m connmark --mark 0x20 -j CONNMARK --restore-mark 2>/dev/null || iptables -t mangle -A PREROUTING ! -i eth0.32 -m connmark --mark 0x20 -j CONNMARK --restore-mark' "$pf" \
+  && ! grep -q 'ocisaas0\|lookup 105\|0x5 \|lookup main' "$pf" \
+  && grep -q 'systemd-run.*--unit=nuit-cloud-platform-vlan-rollback' "$CALLS" && ! grep -q 'unit=nuit-cloud-vlan-rollback' "$CALLS" && grep -q 'ifup eth0.32' "$CALLS" && grep -q 'systemctl stop nuit-cloud-platform-vlan-rollback.timer' "$CALLS" \
+  && [ -f "$ROOT/var/lib/nuit-cloud-agent/address/platform-vlan/rollback.sh" ] && [ ! -e "$ROOT/var/lib/nuit-cloud-agent/address/platform-vlan/armed" ] \
+  && grep -qx 'eth0.32 10.32.0.12/24' "$STATE/ip-addrs" && grep -qx 'eth0 10.10.10.170/24' "$STATE/ip-addrs" \
+  && ok "ncs_platform_vlan: its own file (nuit-cloud-vlan32), rp_filter 2, table 132 by its gateway and to its own network, mark 0x20, its own rollback unit and state, no pod rules" || { cat "$tmp/out"; cat "$pf"; cat "$CALLS"; bad "psn apply result"; }
+grep -qxF "$(printf '1032:\tfrom all fwmark 0x20 lookup 132')" "$STATE/ip-rules" && grep -qxF "$(printf '1033:\tfrom 10.32.0.12 lookup 132')" "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
+  && [ "$(sort "$STATE/ip-t132")" = "$(printf '%s\n' '10.32.0.0/24 dev eth0.32 src 10.32.0.12' 'default via 10.32.0.1 dev eth0.32' | sort)" ] \
+  && [ "$(grep -v 'lookup 132' "$STATE/ip-rules" | sed 's/^[0-9]*:[[:space:]]*//' | sort)" = "$tenant_rules" ] && [ "$(grep -v '0x20' "$STATE/iptables")" = "$tenant_ipt" ] && [ "$(cat "$STATE/ip-t105")" = "$tenant_t105" ] \
+  && ok "ncs_platform_vlan: rules 1032 (fwmark 0x20) and 1033 (from 10.32.0.12) to table 132 are in place, and the tenant VLAN's rules, marks and table 105 are as they were" || { cat "$STATE/ip-rules" "$STATE/ip-t132" "$STATE/iptables"; bad "psn rules"; }
+# from here on eth0.32 is a link the machine has (the stub ifup makes none)
+echo eth0.32 >>"$STATE/ip-links"
+[ "$(route_of eth0.32)" = 132 ] && [ "$(route_of eth0.5)" = 105 ] && ok "ncs_platform_vlan: a reply to a connection that arrived on the platform services network goes by table 132, one that arrived on the tenant VLAN still by 105" || bad "replies by $(route_of eth0.32) and $(route_of eth0.5)"
+[ "$(route_of pod)" = 105 ] && [ "$(route_of pod 10.32.0.20)" = 105 ] && ok "ncs_platform_vlan: pods reach the platform services network only through the router (by the tenant VLAN's gateway, never directly)" || bad "pods to the platform services network by $(route_of pod 10.32.0.20)"
+: >"$CALLS"; psn_run >"$tmp/out" 2>&1 && psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 && [ ! -s "$CALLS" ] && [ "$(psn_rules)" = 2 ] \
+  && ok "ncs_platform_vlan: a second run is a no-op, and both its check and the tenant VLAN's are clean" || { cat "$tmp/out"; cat "$CALLS"; bad "psn idempotent"; }
+# the tenant VLAN applied again leaves every rule of the platform services network alone, and the reverse
+cp "$STATE/ip-rules" "$tmp/both.rules"; cp "$STATE/iptables" "$tmp/both.ipt"; cp "$pf" "$tmp/psn.file"; cp "$f" "$tmp/tenant.file"
+rm -f "$f"; vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "tenant apply beside the platform services network"; }
+[ "$(rule_set)" = "$(sed 's/^[0-9]*:[[:space:]]*//' "$tmp/both.rules" | sort)" ] && cmp -s "$STATE/iptables" "$tmp/both.ipt" && cmp -s "$pf" "$tmp/psn.file" && cmp -s "$f" "$tmp/tenant.file" && psn_run --check >/dev/null 2>&1 \
+  && ok "ncs_vlan beside it: the tenant VLAN's apply keeps the platform services network's rules, marks and file" || { cat "$tmp/out"; diff "$tmp/both.rules" "$STATE/ip-rules"; bad "tenant apply removed platform rules"; }
+# a stale rule of each kind: each feature sees and prunes only its own
+printf '1033:\tfrom 10.32.0.11 lookup 132\n1041:\tfrom all to 10.21.0.0/24 iif ocisaas0 [detached] lookup main\n' >>"$STATE/ip-rules"
+psn_run --check >/dev/null 2>&1 && bad "a stale rule to table 132 passed the platform check"
+vlan_run --check >/dev/null 2>&1 && bad "a stale pod rule passed the tenant check"
+: >"$CALLS"; psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn prune"; }
+! grep -q 'from 10.32.0.11 lookup 132' "$STATE/ip-rules" && grep -q 'to 10.21.0.0/24 iif ocisaas0' "$STATE/ip-rules" && grep -qx 'ip rule del from 10.32.0.11 lookup 132 priority 1033' "$CALLS" && ! grep -q 'ip rule del .*ocisaas0\|ip rule del .*lookup 105\|iptables -t mangle -D' "$CALLS" \
+  && psn_run --check >/dev/null 2>&1 && ok "ncs_platform_vlan: its pruning removes a stale rule to table 132 (an address it had before) and nothing of the tenant VLAN's, a stale pod rule included" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "psn prune scope"; }
+printf '1033:\tfrom 10.32.0.11 lookup 132\n' >>"$STATE/ip-rules"
+: >"$CALLS"; vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "tenant prune beside psn"; }
+! grep -q 'to 10.21.0.0/24 iif ocisaas0' "$STATE/ip-rules" && grep -q 'from 10.32.0.11 lookup 132' "$STATE/ip-rules" && grep -qxF "$(printf '1032:\tfrom all fwmark 0x20 lookup 132')" "$STATE/ip-rules" && grep -qxF "$(printf '1033:\tfrom 10.32.0.12 lookup 132')" "$STATE/ip-rules" \
+  && ! grep -q 'ip rule del .*lookup 132' "$CALLS" && [ "$(grep -c '0x20' "$STATE/iptables")" = 2 ] \
+  && ok "ncs_vlan beside it: the tenant VLAN's pruning removes its stale pod rule and no rule to table 132, the platform's stale one included" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "tenant prune scope"; }
+psn_run >/dev/null 2>&1 && psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 && ok "both VLANs on one machine: each check clean after both applied" || bad "both clean"
+# a line the tenant-address task wrote into its file is kept
+awk '{print} $1 == "address" {print "    post-up ip addr add 10.32.0.20/24 dev eth0.32 2>/dev/null || true"}' "$pf" >"$pf.new"; mv "$pf.new" "$pf"; netmodel add 10.32.0.20/24 eth0.32
+: >"$CALLS"; psn_run --check >/dev/null 2>&1 || bad "a tenant-address line in the platform services network's file made it drift"
+sed -i.bak '/lookup 132/d' "$STATE/ip-rules"; sed -i.bak '/0x20/d' "$STATE/iptables"; : >"$STATE/ip-t132"; : >"$CALLS"
+psn_run --check >/dev/null 2>&1 && bad "the platform services network without its rules, marks and table passed the check"
+before_addrs="$(sort "$STATE/ip-addrs")"
+psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn live"; }
+grep -q 'done    ncs_platform_vlan' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip link' "$CALLS" && [ "$(sort "$STATE/ip-addrs")" = "$before_addrs" ] && grep -q 'post-up ip addr add 10.32.0.20/24 dev eth0.32' "$pf" \
+  && grep -qx 'ip rule add fwmark 0x20 lookup 132 priority 1032' "$CALLS" && grep -qx 'ip rule add from 10.32.0.12 lookup 132 priority 1033' "$CALLS" && [ "$(grep -c '0x20' "$STATE/iptables")" = 2 ] \
+  && grep -q 'eth0.32 was up already and was left up; added as it runs: 2 routing item' "$tmp/out" && psn_run --check >/dev/null 2>&1 \
+  && ok "ncs_platform_vlan: on an interface that is up, its rules, marks and table are put back as it runs (no ifup), and the tenant-address task's line in its file is kept" || { cat "$tmp/out"; cat "$CALLS"; bad "psn live result"; }
+# the platform cannot be reached afterwards: everything this run added goes, and the tenant VLAN is untouched
+sed -i.bak '/lookup 132/d' "$STATE/ip-rules"; sed -i.bak '/0x20/d' "$STATE/iptables"; : >"$STATE/ip-t132"; cp "$pf" "$tmp/psn.before"; cp "$STATE/ip-rules" "$tmp/rules.before"; : >"$CALLS"; touch "$STATE/curl-fail"
+psn_run >"$tmp/out" 2>&1 && bad "an unproved platform services network change was kept"
+grep -q 'FAILED  ncs_platform_vlan' "$tmp/out" && [ "$(psn_rules)" = 0 ] && ! grep -q '0x20' "$STATE/iptables" && [ ! -s "$STATE/ip-t132" ] && cmp -s "$pf" "$tmp/psn.before" && cmp -s "$STATE/ip-rules" "$tmp/rules.before" \
+  && grep -q 'undoing the platform services network change' "$tmp/out" && vlan_run --check >/dev/null 2>&1 \
+  && ok "ncs_platform_vlan: a change the platform cannot be reached after is undone (its rules, marks and table routes), and the tenant VLAN is untouched" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "psn rollback"; }
+rm -f "$STATE/curl-fail"
+# a new address on it, as it runs: the old source rule is stale and goes, the old address goes after the proof, table 132 follows
+psn_run >/dev/null 2>&1 || bad "psn before renumber"
+: >"$CALLS"; PSN_ADDR=10.32.0.13 psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn renumber"; }
+grep -qx '    address 10.32.0.13/24' "$pf" && grep -qx 'ip rule del from 10.32.0.12 lookup 132 priority 1033' "$CALLS" && grep -qxF "$(printf '1033:\tfrom 10.32.0.13 lookup 132')" "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
+  && grep -qx 'eth0.32 10.32.0.13/24' "$STATE/ip-addrs" && ! grep -qx 'eth0.32 10.32.0.12/24' "$STATE/ip-addrs" && grep -qx '10.32.0.0/24 dev eth0.32 src 10.32.0.13' "$STATE/ip-t132" \
+  && PSN_ADDR=10.32.0.13 psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 \
+  && ok "ncs_platform_vlan: a new address as it runs replaces the source rule (the old one pruned) and table 132's route, and removes the old address after the proof" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules" "$STATE/ip-t132" "$STATE/ip-addrs"; bad "psn renumber result"; }
+# what it is given must be one private network on a VLAN from 2 to 4094; without it nothing happens
+cp "$pf" "$tmp/psn.before"; : >"$CALLS"
+for hostile in "PSN_ID=" "PSN_ID=1" "PSN_ID=4095" "PSN_ID=32;reboot" "PSN_ADDR=" "PSN_ADDR=8.8.8.12" "PSN_ADDR=172.32.0.12" "PSN_GW=10.33.0.1" "PSN_GW=10.32.0.13" "PSN_PFX=8" "PSN_PFX=31" "PSN_ADDR=10.32.0.999"; do
+  (export "$hostile"; PSN_ADDR="${PSN_ADDR-10.32.0.13}"; export PSN_ADDR; psn_run) >"$tmp/out" 2>&1 && bad "hostile $hostile accepted"
+  grep -q 'MANUAL  ncs_platform_vlan' "$tmp/out" && [ ! -s "$CALLS" ] && cmp -s "$pf" "$tmp/psn.before" || { cat "$tmp/out"; cat "$CALLS"; bad "hostile $hostile changed something"; }
+done
+env -u NCS_PSN_ID sh "$here/bootstrap.sh" nuit-cloud-platform-network >"$tmp/out" 2>&1 && bad "the profile ran without the network"
+grep -q 'MANUAL  ncs_platform_vlan' "$tmp/out" && grep -q "platform services network's address was not given" "$tmp/out" && [ ! -s "$CALLS" ] \
+  && ok "ncs_platform_vlan: no network given, a VLAN id outside 2-4094, a public address, a gateway outside its network or a bad prefix changes nothing" || { cat "$tmp/out"; bad "psn refusals"; }
+# the same VLAN id as the tenant VLAN: neither feature takes the other's file
+(PSN_ID=5; PSN_ADDR=10.20.0.50; PSN_GW=10.20.0.1; export PSN_ID PSN_ADDR PSN_GW; psn_run) >"$tmp/out" 2>&1 && bad "the platform services network took the tenant VLAN's file"
+grep -q 'MANUAL  ncs_platform_vlan' "$tmp/out" && grep -q 'nuit-cloud-vlan5 is not the platform services network' "$tmp/out" && cmp -s "$f" "$tmp/tenant.file" || { cat "$tmp/out"; bad "psn on the tenant VLAN's id"; }
+cp "$f" "$tmp/tenant.keep"; cp "$pf" "$ROOT/etc/network/interfaces.d/nuit-cloud-vlan5"; : >"$CALLS"
+vlan_run >"$tmp/out" 2>&1 && bad "the tenant VLAN took the platform services network's file"
+grep -q 'MANUAL  ncs_vlan' "$tmp/out" && grep -q 'nuit-cloud-vlan5 is not the tenant VLAN' "$tmp/out" && [ ! -s "$CALLS" ] && cmp -s "$pf" "$ROOT/etc/network/interfaces.d/nuit-cloud-vlan5" \
+  && ok "the two VLAN features never take each other's file, given the same VLAN id" || { cat "$tmp/out"; bad "tenant on the platform's file"; }
+cp "$tmp/tenant.keep" "$f"
 
 # 11. ncs_ssh_harden: passwords and root login off only when a key the platform names can still get in, with a timer until confirmed
 ssh-keygen -q -t ed25519 -N '' -C test-admin -f "$tmp/adminkey" && FP="$(ssh-keygen -lf "$tmp/adminkey.pub" | awk '{print $2}')"
