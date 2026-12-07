@@ -1357,7 +1357,8 @@ vlan_tenant_lines() {
 
 # vlan_render <parent> [existing file] [VLAN interface] -> the stanza on stdout, keeping the existing file's tenant lines. The VLAN
 # interface is <parent>.<id> unless given, or unless that would not fit (vlan<id>, which then names its parent with vlan-raw-device).
-vlan_render() { # vlan_render <parent> [existing file] [VLAN interface]
+vlan_render() { # vlan_render <parent> [existing file] [VLAN interface]; the tenant VLAN's file unless vlan_ctx chose another
+  [ -n "${V_KIND:-}" ] || vlan_ctx tenant   # internal/tenantaddress's tests render the tenant file by calling this alone
   _if="$1"; _vif="${3:-$(vlan_ifname "$_if" "$V_ID")}"
   _vsys="$(printf '%s' "$_vif" | tr . /)"   # sysctl writes a dot in an interface name as a slash
   if [ "$V_KIND" = platform ]; then
