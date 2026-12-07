@@ -231,12 +231,18 @@ f_cgroup2_do() { echo "  boot with the unified cgroup hierarchy (systemd.unified
 #   NCS_RUNTIME_ROOT_FINGERPRINT  the fingerprint of the root key the bundle's keys must chain to. artifacts.pub comes from the
 #                                 bundle, so checking the guest artifacts against it alone would be circular: this pins the anchor
 #   NCS_CONTAINERD_TARBALL        the pinned official containerd 2.x release (Debian's own package is 1.7)
+#   NCS_CONTAINERD_VERSION        its version ("2.2.10"), also given to a check: the runtime's containerd must be that one
 #   NCS_CRICTL_TARBALL            the pinned crictl release (Debian 13 has no cri-tools package)
 # Run by hand without them, the feature says what is missing. The first install gives the node the bundle's initial policy, which
 # admits namespace nuit-cloud-platform only; the platform's hourly policy-sync replaces it once the node is a registered pool host.
 OCISAAS_ETC="${OCISAAS_ETC:-/etc/oci-saas}"
-# Where the pinned containerd 2.x goes when the machine has an older one it must not replace.
+# Where the pinned containerd 2.x lives, always (nuit-cloud/nuit-cloud#251): a directory of the runtime's own that no package ships into,
+# with the runtime's unit pointed at it by a systemd drop-in (which survives the bundle rewriting the unit). /usr/bin/containerd is the
+# path of Debian's `containerd` package (1.7, pulled in by docker.io): a pinned 2.x put there is overwritten when Docker is installed,
+# and the runtime would then start 1.7 with its v3 config on its next restart. Before #251 the pinned 2.x went to /usr/bin/containerd
+# when nothing was there; such a machine is drift, and an apply moves it here (ocisaas_containerd_move).
 OCISAAS_CONTAINERD_DIR="${OCISAAS_CONTAINERD_DIR:-/usr/local/lib/oci-saas/bin}"
+OCISAAS_CONTAINERD_DROPIN=/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf
 # The bundle's smoke test (a pod in a microVM answers HTTP) is kept here so the agent's runtime-smoke task can run it later: root-owned, copied from the verified bundle.
 OCISAAS_SMOKE="${OCISAAS_SMOKE:-/usr/local/lib/nuit-cloud/oci-saas-smoke.sh}"
 # What "installed" means, in two parts the platform tells apart: the runtime is *running* here (its binary, its service, its socket, its keys),
@@ -255,9 +261,38 @@ ocisaas_recorded() {
   # when the platform names a bundle, the one recorded must be it (an upgrade then shows as drift)
   [ -z "${NCS_RUNTIME_BUNDLE_SHA256:-}" ] || [ "$(cat "$(p "$OCISAAS_ETC/installed-bundle")" 2>/dev/null)" = "$NCS_RUNTIME_BUNDLE_SHA256" ]
 }
+ocisaas_containerd_dropin() { printf '[Service]\nExecStart=\nExecStart=%s/containerd --config %s/containerd.toml\n' "$OCISAAS_CONTAINERD_DIR" "$OCISAAS_ETC"; }
+# containerd_version_of <binary> -> the version it says it is, without a leading v ("2.2.10" from "containerd github.com/containerd/
+# containerd/v2 v2.2.10 <commit>"), or nothing
+containerd_version_of() {
+  "$1" --version 2>/dev/null | awk '{for (i = 2; i <= NF; i++) if ($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+/) {v = $i; sub(/^v/, "", v); print v; exit}}'
+}
+# containerd_version_ok <version>: the pinned one when the platform names it (NCS_CONTAINERD_VERSION), else any 2.x
+containerd_version_ok() {
+  if [ -n "${NCS_CONTAINERD_VERSION:-}" ]; then [ "$1" = "${NCS_CONTAINERD_VERSION#v}" ]; else case "$1" in 2.*) return 0 ;; *) return 1 ;; esac; fi
+}
+containerd_wanted() { if [ -n "${NCS_CONTAINERD_VERSION:-}" ]; then echo "the pinned ${NCS_CONTAINERD_VERSION#v}"; else echo "containerd 2.x"; fi; }
+# ocisaas_containerd_why -> why the runtime's containerd is not the pinned one in its own directory, or nothing when it is: the binary there
+# and its version, the drop-in that points the unit at it, and the running containerd-ocisaas started from that file (the kernel shows a
+# file replaced since as "<path> (deleted)"). The running one is skipped when it cannot be read (not running, or /proc not readable).
+ocisaas_containerd_why() {
+  _cb="$(p "$OCISAAS_CONTAINERD_DIR/containerd")"
+  [ -x "$_cb" ] || { echo "it is not in $OCISAAS_CONTAINERD_DIR (the runtime's own directory)"; return 0; }
+  _cv="$(containerd_version_of "$_cb")"
+  containerd_version_ok "$_cv" || { echo "$OCISAAS_CONTAINERD_DIR/containerd is ${_cv:-of no version it says}, not $(containerd_wanted)"; return 0; }
+  [ "$(cat "$(p "$OCISAAS_CONTAINERD_DROPIN")" 2>/dev/null)" = "$(ocisaas_containerd_dropin)" ] || { echo "the runtime's unit is not pointed at it ($OCISAAS_CONTAINERD_DROPIN)"; return 0; }
+  _cpid="$(systemctl show -p MainPID --value containerd-ocisaas 2>/dev/null)" || _cpid=
+  case "$_cpid" in '' | 0 | *[!0-9]*) return 0 ;; esac
+  _cexe="$(readlink "$(p "/proc/$_cpid/exe")" 2>/dev/null)" || return 0
+  [ -z "$_cexe" ] || [ "$_cexe" = "$OCISAAS_CONTAINERD_DIR/containerd" ] || echo "the running containerd-ocisaas was started from $_cexe, not $OCISAAS_CONTAINERD_DIR/containerd"
+  return 0
+}
 f_oci_saas_runtime_ok() {
   if ocisaas_running; then
-    ocisaas_recorded && return 0
+    _cwhy="$(ocisaas_containerd_why)"
+    ocisaas_recorded && [ -z "$_cwhy" ] && return 0
+    [ -z "$_cwhy" ] || echo "  the runtime's containerd: $_cwhy. Applying this profile puts the pinned containerd in $OCISAAS_CONTAINERD_DIR and restarts containerd-ocisaas (running pods keep running)" >&2
+    ocisaas_recorded && return 1
     missing=
     [ -x "$(p "$OCISAAS_SMOKE")" ] || missing="the smoke-test script ($OCISAAS_SMOKE)"
     if [ ! -e "$(p "$OCISAAS_ETC/installed-bundle")" ]; then
@@ -300,13 +335,12 @@ f_oci_saas_runtime_do() {
   sv="$(systemctl --version 2>/dev/null | awk 'NR==1 {print $2}')"
   [ "${sv:-0}" -ge 254 ] 2>/dev/null || { echo "  the runtime needs systemd 254 or newer (this is ${sv:-unknown})" >&2; return 3; }
 
-  # The runtime needs containerd 2.x. With none on the machine the pinned release goes to /usr/bin; with 2.x there it is used. An older one
-  # there (Docker's, which other services depend on) is left alone: the pinned 2.x goes in a directory of its own and the runtime's unit is
-  # pointed at it by a systemd drop-in (which survives the bundle rewriting the unit). The bundle's installer only needs a containerd 2.x first
-  # on PATH and an executable /usr/bin/containerd, so nobody has to decide anything and Docker keeps the containerd it has.
-  have="$("$(p /usr/bin/containerd)" --version 2>/dev/null || true)"
-  dedicated=
-  if [ -n "$have" ] && ! printf '%s' "$have" | grep -qE ' v?2\.'; then dedicated=1; fi
+  # Only the runtime's containerd is not what it should be (a machine set up before nuit-cloud/nuit-cloud#251, with the pinned 2.x at
+  # /usr/bin/containerd, or a newly pinned containerd): it is moved on its own, with one containerd-ocisaas restart and nothing else.
+  if ocisaas_running && ocisaas_recorded; then
+    ocisaas_containerd_move
+    return
+  fi
 
   _need=
   for _pk in erofs-utils e2fsprogs iptables containernetworking-plugins xxd python3-minimal; do dpkg -s "$_pk" >/dev/null 2>&1 || _need=1; done
@@ -328,19 +362,12 @@ f_oci_saas_runtime_do() {
     rm -rf "$work"; echo "  the bundle's keys chain to root $got, not the root the platform pinned: nothing was installed" >&2; return 1
   fi
 
-  bundle_path="$PATH"
-  if [ -n "$dedicated" ]; then
-    ded="$(p "$OCISAAS_CONTAINERD_DIR")"
-    mkdir -p "$ded" "$(p /etc/systemd/system/containerd-ocisaas.service.d)"
-    tar -xzf "$NCS_CONTAINERD_TARBALL" -C "$work" bin/containerd || { rm -rf "$work"; echo "  could not unpack containerd" >&2; return 1; }
-    install -m 0755 "$work/bin/containerd" "$ded/containerd"
-    printf '[Service]\nExecStart=\nExecStart=%s/containerd --config %s/containerd.toml\n' "$OCISAAS_CONTAINERD_DIR" "$OCISAAS_ETC" >"$(p /etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf)"
-    echo "  /usr/bin/containerd is $have, which other services use: it is left alone, and the runtime runs the pinned containerd 2.x from $OCISAAS_CONTAINERD_DIR" >&2
-    bundle_path="$ded:$PATH"
-  elif [ -z "$have" ]; then
-    tar -xzf "$NCS_CONTAINERD_TARBALL" -C "$work" bin/containerd || { rm -rf "$work"; echo "  could not unpack containerd" >&2; return 1; }
-    install -m 0755 "$work/bin/containerd" "$(p /usr/bin/containerd)"
-  fi
+  # The runtime runs the pinned containerd 2.x from its own directory, whatever /usr/bin/containerd is (nuit-cloud/nuit-cloud#251). The
+  # bundle's installer is told where it is (--containerd, every bundle from oci-saas 0.1.1) and finds it first on PATH.
+  ocisaas_containerd_put "$work" || { rm -rf "$work"; return 1; }
+  ocisaas_usr_bin_note
+  containerd_flag=
+  if grep -q -- '--containerd)' "$dir/packaging/dedicated/install.sh"; then containerd_flag="--containerd $OCISAAS_CONTAINERD_DIR/containerd"; fi
 
   if [ ! -x "$(p /usr/local/bin/crictl)" ] && ! command -v crictl >/dev/null 2>&1; then
     work2="$(mktemp -d)"
@@ -361,14 +388,94 @@ f_oci_saas_runtime_do() {
     fi
   fi
   # shellcheck disable=SC2086
-  PATH="$bundle_path" "$dir/packaging/dedicated/install.sh" --bin "$dir/bin" --guest "$dir/guest" --artifacts-pub "$dir/artifacts.pub" \
-    --policy-pub "$dir/policy.pub" $mode --cni-bin /usr/lib/cni --add-user "$NC_USER" \
+  PATH="$(p "$OCISAAS_CONTAINERD_DIR"):$PATH" "$dir/packaging/dedicated/install.sh" --bin "$dir/bin" --guest "$dir/guest" --artifacts-pub "$dir/artifacts.pub" \
+    --policy-pub "$dir/policy.pub" $mode $containerd_flag --cni-bin /usr/lib/cni --add-user "$NC_USER" \
     || { rm -rf "$work"; echo "  the bundle's install.sh failed (its output is above)" >&2; return 1; }
-  [ -z "$restart_after" ] || systemctl restart containerd-ocisaas   # running pods keep running
+  # running pods keep running through a restart (KillMode=process). A runtime that was running before and that the installer did not restart
+  # (an older install.sh, or one run over a runtime installed by hand) is restarted when it is not yet on the pinned containerd.
+  if [ -n "$restart_after" ] || { systemctl is-active --quiet containerd-ocisaas && [ -n "$(ocisaas_containerd_why)" ]; }; then
+    systemctl daemon-reload; systemctl restart containerd-ocisaas
+  fi
   mkdir -p "$(p "$OCISAAS_ETC")" "$(dirname "$(p "$OCISAAS_SMOKE")")"
   install -m 0755 "$dir/packaging/dedicated/smoke.sh" "$(p "$OCISAAS_SMOKE")"
   printf '%s\n' "${NCS_RUNTIME_BUNDLE_SHA256:-unknown}" >"$(p "$OCISAAS_ETC/installed-bundle")"
   rm -rf "$work"
+  ocisaas_usr_bin_retire
+}
+
+# ocisaas_containerd_put <work dir>: the pinned containerd from NCS_CONTAINERD_TARBALL into the runtime's own directory, and the drop-in that
+# points the runtime's unit at it. The binary goes through a new file and a rename (the running containerd may be that file: writing it in
+# place would fail as busy). It must say it is 2.x, and the pinned version when one is named. Nothing is restarted.
+ocisaas_containerd_put() {
+  mkdir -p "$1/containerd-new"
+  tar -xzf "$NCS_CONTAINERD_TARBALL" -C "$1/containerd-new" bin/containerd || { echo "  could not unpack containerd" >&2; return 1; }
+  _nv="$(containerd_version_of "$1/containerd-new/bin/containerd")"
+  case "$_nv" in 2.*) ;; *) echo "  the containerd tarball holds ${_nv:-a containerd of no version it says}, not containerd 2.x: nothing was changed" >&2; return 1 ;; esac
+  containerd_version_ok "$_nv" || { echo "  the containerd tarball holds $_nv, not $(containerd_wanted): nothing was changed" >&2; return 1; }
+  _ded="$(p "$OCISAAS_CONTAINERD_DIR")"; _dropin="$(p "$OCISAAS_CONTAINERD_DROPIN")"
+  mkdir -p "$_ded" "$(dirname "$_dropin")"
+  install -m 0755 "$1/containerd-new/bin/containerd" "$_ded/containerd.nuit-new" && mv -f "$_ded/containerd.nuit-new" "$_ded/containerd" || return 1
+  ocisaas_containerd_dropin >"$_dropin.nuit-new" && mv -f "$_dropin.nuit-new" "$_dropin"
+}
+
+# ocisaas_runtime_up: containerd-ocisaas is active with its socket, waiting up to 30 seconds for it
+ocisaas_runtime_up() {
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    systemctl is-active --quiet containerd-ocisaas && [ -e "$(p /run/oci-saas/containerd.sock)" ] && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# ocisaas_containerd_move: put the pinned containerd in the runtime's own directory and restart containerd-ocisaas on it. Only containerd
+# stops (KillMode=process): running pods keep running and their shims reconnect, as for any containerd-ocisaas restart. If it does not
+# come back, the binary and the drop-in it had are put back and it is restarted on them, and the apply fails.
+ocisaas_containerd_move() {
+  _mw="$(mktemp -d)"
+  _ded="$(p "$OCISAAS_CONTAINERD_DIR")"; _dropin="$(p "$OCISAAS_CONTAINERD_DROPIN")"
+  [ ! -e "$_ded/containerd" ] || cp -p "$_ded/containerd" "$_mw/containerd.before"
+  [ ! -e "$_dropin" ] || cp -p "$_dropin" "$_mw/dropin.before"
+  ocisaas_containerd_put "$_mw" || { rm -rf "$_mw"; return 1; }
+  echo "  restarting containerd-ocisaas on the pinned containerd $_nv from $OCISAAS_CONTAINERD_DIR: only containerd restarts, running pods keep running" >&2
+  systemctl daemon-reload; systemctl restart containerd-ocisaas
+  if ! ocisaas_runtime_up; then
+    if [ -e "$_mw/containerd.before" ]; then cp -p "$_mw/containerd.before" "$_ded/containerd.nuit-new" && mv -f "$_ded/containerd.nuit-new" "$_ded/containerd"; else rm -f "$_ded/containerd"; fi
+    if [ -e "$_mw/dropin.before" ]; then cp -p "$_mw/dropin.before" "$_dropin"; else rm -f "$_dropin"; fi
+    systemctl daemon-reload; systemctl restart containerd-ocisaas
+    rm -rf "$_mw"
+    echo "  containerd-ocisaas did not come back on $OCISAAS_CONTAINERD_DIR/containerd ($_nv), so the containerd it ran before was put back and it was restarted on that (journalctl -u containerd-ocisaas)" >&2
+    return 1
+  fi
+  rm -rf "$_mw"
+  ocisaas_usr_bin_retire
+  return 0
+}
+
+# What /usr/bin/containerd is now, said once: another service's containerd (Docker's 1.x, say) is left alone.
+ocisaas_usr_bin_note() {
+  _ubv="$(containerd_version_of "$(p /usr/bin/containerd)")"
+  [ -n "$_ubv" ] || return 0
+  case "$_ubv" in 2.*) ;; *) echo "  /usr/bin/containerd is $_ubv, which other services use: it is left alone, and the runtime runs the pinned containerd from $OCISAAS_CONTAINERD_DIR" >&2 ;; esac
+}
+
+# ocisaas_usr_bin_retire: once the runtime runs from its own directory, a /usr/bin/containerd that an earlier agent put there (a 2.x no package
+# owns) goes, so a later docker.io finds the path free; one a package owns (Debian's containerd, Docker's containerd.io) is never touched,
+# and neither is one that is not 2.x, one a containerd or docker service may use, one a process is running from, or any when dpkg cannot
+# say who owns it.
+ocisaas_usr_bin_retire() {
+  _ub="$(p /usr/bin/containerd)"
+  [ -e "$_ub" ] || return 0
+  [ -z "$(ocisaas_containerd_why)" ] || return 0
+  command -v dpkg >/dev/null 2>&1 || return 0
+  if dpkg -S /usr/bin/containerd >/dev/null 2>&1; then echo "  /usr/bin/containerd belongs to a package and is left alone" >&2; return 0; fi
+  case "$(containerd_version_of "$_ub")" in 2.*) ;; *) return 0 ;; esac
+  for _us in containerd docker; do
+    if systemctl is-active --quiet "$_us" || systemctl is-enabled --quiet "$_us"; then echo "  /usr/bin/containerd is left alone: the $_us service may use it" >&2; return 0; fi
+  done
+  for _ue in "$(p /proc)"/[0-9]*/exe; do
+    case "$(readlink "$_ue" 2>/dev/null)" in /usr/bin/containerd | "/usr/bin/containerd (deleted)") echo "  /usr/bin/containerd is left alone: a process still runs it" >&2; return 0 ;; esac
+  done
+  rm -f "$_ub" && echo "  removed /usr/bin/containerd, the copy of the pinned containerd an earlier agent put there (no package owns it): the runtime runs it from $OCISAAS_CONTAINERD_DIR" >&2
 }
 
 # What is installed, compared with the pinned bundle: the first file that differs, or nothing when the install is that bundle. Only what the

@@ -123,7 +123,7 @@ grep -q 'MANUAL  kvm' "$tmp/out" && grep -q 'modprobe kvm_intel' "$CALLS" && gre
 OCI="$tmp/oci"; mkdir -p "$OCI/bundle/packaging/dedicated" "$OCI/bundle/bin" "$OCI/bundle/guest" "$OCI/bundle/policy" "$OCI/cd/bin"
 printf 'root 00112233445566778899aabbccddeeff\n' >"$OCI/bundle/artifacts.pub"; cp "$OCI/bundle/artifacts.pub" "$OCI/bundle/policy.pub"
 printf '#!/bin/sh\necho smoke\n' >"$OCI/bundle/packaging/dedicated/smoke.sh"; chmod +x "$OCI/bundle/packaging/dedicated/smoke.sh"
-printf '#!/bin/sh\necho "install.sh $*" >>"$CALLS"\necho "containerd=$(command -v containerd)" >>"$CALLS"\ntouch "$ROOT/run/oci-saas/containerd.sock" "$STATE/active-containerd-ocisaas"; : >"$ROOT/usr/local/bin/crictl-ocisaas"; chmod +x "$ROOT/usr/local/bin/crictl-ocisaas"; mkdir -p "$ROOT/etc/oci-saas"; cp "%s/bundle/artifacts.pub" "$ROOT/etc/oci-saas/artifacts.pub"; cp "%s/bundle/policy.pub" "$ROOT/etc/oci-saas/policy.pub"\n' "$OCI" "$OCI" >"$OCI/bundle/packaging/dedicated/install.sh"
+printf '#!/bin/sh\n# takes --containerd) FILE, as every bundle from oci-saas 0.1.1 does\necho "install.sh $*" >>"$CALLS"\necho "containerd=$(command -v containerd)" >>"$CALLS"\ntouch "$ROOT/run/oci-saas/containerd.sock" "$STATE/active-containerd-ocisaas"; : >"$ROOT/usr/local/bin/crictl-ocisaas"; chmod +x "$ROOT/usr/local/bin/crictl-ocisaas"; mkdir -p "$ROOT/etc/oci-saas"; cp "%s/bundle/artifacts.pub" "$ROOT/etc/oci-saas/artifacts.pub"; cp "%s/bundle/policy.pub" "$ROOT/etc/oci-saas/policy.pub"\n' "$OCI" "$OCI" >"$OCI/bundle/packaging/dedicated/install.sh"
 chmod +x "$OCI/bundle/packaging/dedicated/install.sh"
 printf '#!/bin/sh\necho "containerd github.com/containerd/containerd/v2 v2.2.10"\n' >"$OCI/cd/bin/containerd"; chmod +x "$OCI/cd/bin/containerd"
 tar -C "$OCI" -czf "$OCI/bundle.tar.gz" bundle; tar -C "$OCI/cd" -czf "$OCI/containerd.tar.gz" bin
@@ -131,6 +131,13 @@ printf '#!/bin/sh\necho crictl\n' >"$OCI/crictl"; chmod +x "$OCI/crictl"; tar -C
 mkdir -p "$ROOT/run/oci-saas" "$ROOT/usr/bin" "$ROOT/usr/local/lib/nuit-cloud"; rm -f "$ROOT/usr/local/bin/crictl-ocisaas"; rm -f "$STATE/active-containerd-ocisaas"
 GOODFP="$(printf '00112233445566778899aabbccddeeff' | xxd -r -p | sha256sum | awk '{print $1}')"
 stub systemd-version 'true'; stub systemctl 'case "$1" in --version) echo "systemd 257 (257.9-1)";; is-enabled|is-active|show) ;; *) echo "systemctl $*" >>"$CALLS";; esac
+# with $STATE/model-exe, a restart of containerd-ocisaas starts it from what its drop-in names (/proc/<MainPID>/exe), and with
+# $STATE/ded-fails one started from the runtime'"'"'s own directory does not come up
+if [ -e "$STATE/model-exe" ] && [ "$1 ${2:-}" = "restart containerd-ocisaas" ]; then
+  exe="$(sed -n "s/^ExecStart=\\([^ ]*\\) .*/\\1/p" "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf" 2>/dev/null | tail -n 1)"
+  exe="${exe:-/usr/bin/containerd}"; ln -sfn "$exe" "$ROOT/proc/$(cat "$STATE/mainpid-containerd-ocisaas")/exe"
+  case "$exe" in /usr/local/lib/oci-saas/*) [ ! -e "$STATE/ded-fails" ] || rm -f "$STATE/active-containerd-ocisaas";; *) touch "$STATE/active-containerd-ocisaas";; esac
+fi
 case "$1" in
   enable) shift; [ "$1" = --now ] && shift; touch "$STATE/enabled-$1"; touch "$STATE/active-$1";;
   is-enabled) shift; [ "$1" = --quiet ] && shift; [ -e "$STATE/enabled-$1" ];;
@@ -150,20 +157,87 @@ printf '#!/bin/sh\necho "containerd github.com/containerd/containerd 1.7.24"\n' 
 env SSHD_ROOT=no SSHD_PASS=no $RT NCS_RUNTIME_ROOT_FINGERPRINT=$GOODFP sh "$here/bootstrap.sh" nuit-container-service >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "an older containerd stopped the install"; }
 grep -q 'done    oci_saas_runtime' "$tmp/out" && grep -q '1.7.24' "$ROOT/usr/bin/containerd" && [ -x "$ROOT/usr/local/lib/oci-saas/bin/containerd" ] \
   && grep -q 'ExecStart=$' "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf" && grep -q 'ExecStart=/usr/local/lib/oci-saas/bin/containerd --config /etc/oci-saas/containerd.toml' "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf" \
-  && grep -q "containerd=$ROOT/usr/local/lib/oci-saas/bin/containerd" "$CALLS" \
+  && grep -q "containerd=$ROOT/usr/local/lib/oci-saas/bin/containerd" "$CALLS" && grep -q -- '--containerd /usr/local/lib/oci-saas/bin/containerd --cni-bin' "$CALLS" \
   && ok "runtime: another service's containerd 1.x is left alone and the runtime runs the pinned 2.x from its own directory, with nobody asked" || { cat "$tmp/out"; cat "$CALLS"; bad "runtime beside an older containerd"; }
 # the same machine again: nothing is installed twice
 rm -rf "$ROOT/usr/local/lib/oci-saas" "$ROOT/etc/systemd/system/containerd-ocisaas.service.d" "$ROOT/etc/oci-saas/installed-bundle" "$ROOT/usr/local/lib/nuit-cloud/oci-saas-smoke.sh" "$ROOT/usr/local/bin/crictl"
 rm -f "$ROOT/usr/bin/containerd"; : >"$CALLS"
 env SSHD_ROOT=no SSHD_PASS=no $RT NCS_RUNTIME_ROOT_FINGERPRINT=$GOODFP sh "$here/bootstrap.sh" nuit-container-service >"$tmp/out" 2>&1 || { tail -40 "$tmp/out"; bad "the runtime did not install"; }
-grep -q 'done    oci_saas_runtime' "$tmp/out" && [ -x "$ROOT/usr/bin/containerd" ] && grep -q -- '--policy-dir .*/policy' "$CALLS" && grep -q -- '--cni-bin /usr/lib/cni --add-user nuitcloud' "$CALLS" && [ "$(cat "$ROOT/etc/oci-saas/installed-bundle")" = abc123 ] \
-  && [ -x "$ROOT/usr/local/bin/crictl" ] && [ -x "$ROOT/usr/local/lib/nuit-cloud/oci-saas-smoke.sh" ] && grep -q 'apt-get install -y -qq erofs-utils' "$CALLS" && ok "runtime: containerd 2.x and the bundle are installed with the bundle's initial policy, and the bundle is recorded" || { cat "$tmp/out"; cat "$CALLS"; bad "runtime install"; }
+grep -q 'done    oci_saas_runtime' "$tmp/out" && [ -x "$ROOT/usr/local/lib/oci-saas/bin/containerd" ] && [ ! -e "$ROOT/usr/bin/containerd" ] \
+  && grep -qx 'ExecStart=/usr/local/lib/oci-saas/bin/containerd --config /etc/oci-saas/containerd.toml' "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf" \
+  && grep -q -- '--containerd /usr/local/lib/oci-saas/bin/containerd' "$CALLS" && grep -q -- '--policy-dir .*/policy' "$CALLS" && grep -q -- '--cni-bin /usr/lib/cni --add-user nuitcloud' "$CALLS" && [ "$(cat "$ROOT/etc/oci-saas/installed-bundle")" = abc123 ] \
+  && [ -x "$ROOT/usr/local/bin/crictl" ] && [ -x "$ROOT/usr/local/lib/nuit-cloud/oci-saas-smoke.sh" ] && grep -q 'apt-get install -y -qq erofs-utils' "$CALLS" && ok "runtime: containerd 2.x (in the runtime's own directory, never /usr/bin, nuit-cloud/nuit-cloud#251) and the bundle are installed with the bundle's initial policy, and the bundle is recorded" || { cat "$tmp/out"; cat "$CALLS"; bad "runtime install"; }
 : >"$ROOT/usr/local/bin/crictl-ocisaas"; chmod +x "$ROOT/usr/local/bin/crictl-ocisaas"; touch "$STATE/active-containerd-ocisaas"
 env SSHD_ROOT=no SSHD_PASS=no $RT sh "$here/bootstrap.sh" nuit-container-service --check >"$tmp/out" 2>&1 && ok "a machine with kvm, cgroup v2 and the runtime is clean" || { cat "$tmp/out"; bad "ncs full"; }
 env SSHD_ROOT=no SSHD_PASS=no NCS_RUNTIME_BUNDLE_SHA256=newer sh "$here/bootstrap.sh" nuit-container-service --check >"$tmp/out" 2>&1 && bad "a different pinned bundle was not drift"
 grep -q 'DRIFT   oci_saas_runtime' "$tmp/out" && ok "runtime: a newly pinned bundle shows as drift" || { cat "$tmp/out"; bad "runtime drift"; }
 : >"$CALLS"; env SSHD_ROOT=no SSHD_PASS=no $RT NCS_RUNTIME_ROOT_FINGERPRINT=$GOODFP sh "$here/bootstrap.sh" nuit-container-service >"$tmp/out" 2>&1 || bad "second run failed"
 ! grep -q 'install.sh' "$CALLS" && ok "runtime: a second apply with the same bundle changes nothing" || { cat "$CALLS"; bad "runtime idempotent"; }
+# The pinned containerd (nuit-cloud/nuit-cloud#251): the check knows the version the platform pins, and that the running runtime was started
+# from the runtime's own directory (a binary replaced since shows as "(deleted)")
+NCS_CHECK() { env SSHD_ROOT=no SSHD_PASS=no NCS_RUNTIME_BUNDLE_SHA256=abc123 "$@" sh "$here/bootstrap.sh" nuit-container-service --check >"$tmp/out" 2>&1; }
+NCS_CHECK NCS_CONTAINERD_VERSION=2.2.10 && ok "runtime: the pinned containerd version in the runtime's own directory is clean" || { cat "$tmp/out"; bad "runtime pinned containerd"; }
+NCS_CHECK NCS_CONTAINERD_VERSION=v2.3.1 && bad "another containerd version than the pinned one passed"
+grep -q 'DRIFT   oci_saas_runtime' "$tmp/out" && grep -q "the runtime's containerd: /usr/local/lib/oci-saas/bin/containerd is 2.2.10, not the pinned 2.3.1" "$tmp/out" \
+  && ok "runtime: a containerd other than the pinned version is drift, and says which it is" || { cat "$tmp/out"; bad "runtime containerd version drift"; }
+mkdir -p "$ROOT/proc/5151"; echo 5151 >"$STATE/mainpid-containerd-ocisaas"
+for exe in /usr/bin/containerd "/usr/local/lib/oci-saas/bin/containerd (deleted)"; do
+  ln -sfn "$exe" "$ROOT/proc/5151/exe"
+  NCS_CHECK NCS_CONTAINERD_VERSION=2.2.10 && bad "a runtime started from $exe passed"
+  grep -q "the running containerd-ocisaas was started from $exe, not /usr/local/lib/oci-saas/bin/containerd" "$tmp/out" || { cat "$tmp/out"; bad "runtime started from $exe"; }
+done
+ln -sfn /usr/local/lib/oci-saas/bin/containerd "$ROOT/proc/5151/exe"
+NCS_CHECK NCS_CONTAINERD_VERSION=2.2.10 && ok "runtime: a running containerd-ocisaas started from another file (/usr/bin, or one replaced since) is drift" || { cat "$tmp/out"; bad "runtime running from its own directory"; }
+rm -f "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf"
+NCS_CHECK NCS_CONTAINERD_VERSION=2.2.10 && bad "a runtime with no drop-in passed"
+grep -q "the runtime's unit is not pointed at it" "$tmp/out" && ok "runtime: a unit not pointed at the runtime's own containerd is drift" || { cat "$tmp/out"; bad "runtime drop-in drift"; }
+# A machine an older agent set up (before #251): the pinned 2.x at /usr/bin/containerd, which no package owns, no drop-in, and the runtime
+# running from it. The check says so and changes nothing; the apply moves it into the runtime's own directory with one restart of
+# containerd-ocisaas (no install.sh, no apt), and the copy in /usr/bin goes once nothing runs it. A package's /usr/bin/containerd is left
+# alone; a containerd that does not come up on the new path is put back as it was.
+mig_old() {
+  rm -rf "$ROOT/usr/local/lib/oci-saas" "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf"
+  cp "$OCI/cd/bin/containerd" "$ROOT/usr/bin/containerd"; touch "$STATE/active-containerd-ocisaas" "$STATE/model-exe"
+  ln -sfn /usr/bin/containerd "$ROOT/proc/5151/exe"; rm -f "$STATE/ded-fails" "$STATE/enabled-docker"; : >"$CALLS"
+}
+mig_apply() { env SSHD_ROOT=no SSHD_PASS=no $RT NCS_CONTAINERD_VERSION=2.2.10 NCS_RUNTIME_ROOT_FINGERPRINT=$GOODFP sh "$here/bootstrap.sh" nuit-container-service >"$tmp/out" 2>&1; }
+DROPIN="$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf"
+mig_old
+NCS_CHECK NCS_CONTAINERD_VERSION=2.2.10 && bad "a runtime on /usr/bin/containerd passed"
+grep -q 'DRIFT   oci_saas_runtime' "$tmp/out" && grep -q "the runtime's containerd: it is not in /usr/local/lib/oci-saas/bin" "$tmp/out" && ! grep -q 'not recorded' "$tmp/out" && [ ! -s "$CALLS" ] \
+  && ok "runtime: the pinned containerd at /usr/bin/containerd (an older agent's machine) is drift, and the check changes nothing" || { cat "$tmp/out" "$CALLS"; bad "runtime migration check"; }
+mkdir -p "$STATE/pkg-/usr/bin"; touch "$STATE/pkg-/usr/bin/containerd"
+mig_apply || { cat "$tmp/out" "$CALLS"; bad "runtime migration (package)"; }
+grep -q 'done    oci_saas_runtime' "$tmp/out" && [ -x "$ROOT/usr/bin/containerd" ] && grep -q '/usr/bin/containerd belongs to a package and is left alone' "$tmp/out" \
+  && [ "$(readlink "$ROOT/proc/5151/exe")" = /usr/local/lib/oci-saas/bin/containerd ] \
+  && ok "runtime: a /usr/bin/containerd that a package owns is left alone when the runtime moves off it" || { cat "$tmp/out" "$CALLS"; bad "runtime migration package"; }
+rm -rf "$STATE/pkg-"
+mig_old; touch "$STATE/enabled-docker"
+mig_apply && [ -x "$ROOT/usr/bin/containerd" ] && grep -q '/usr/bin/containerd is left alone: the docker service may use it' "$tmp/out" \
+  && ok "runtime: an unowned /usr/bin/containerd is left alone while a docker or containerd service may use it" || { cat "$tmp/out" "$CALLS"; bad "runtime migration docker"; }
+mig_old; touch "$STATE/ded-fails"; stub sleep 'true'
+mig_apply && bad "a containerd that did not come up on the new path was kept"
+grep -q 'FAILED  oci_saas_runtime' "$tmp/out" && grep -q 'did not come back' "$tmp/out" && [ ! -e "$DROPIN" ] && [ ! -e "$ROOT/usr/local/lib/oci-saas/bin/containerd" ] && [ -x "$ROOT/usr/bin/containerd" ] \
+  && [ "$(readlink "$ROOT/proc/5151/exe")" = /usr/bin/containerd ] && [ -e "$STATE/active-containerd-ocisaas" ] && [ "$(grep -c 'systemctl restart containerd-ocisaas' "$CALLS")" = 2 ] \
+  && ok "runtime: a containerd-ocisaas that does not come up on the pinned containerd's new path is put back on the one it ran and restarted, and the apply fails" || { cat "$tmp/out" "$CALLS"; bad "runtime migration rollback"; }
+rm -f "$tmp/bin/sleep" "$STATE/ded-fails"
+mig_old
+mig_apply || { cat "$tmp/out" "$CALLS"; bad "runtime migration"; }
+grep -q 'done    oci_saas_runtime' "$tmp/out" && ! grep -q 'install.sh\|apt-get' "$CALLS" && grep -qx 'systemctl daemon-reload' "$CALLS" && [ "$(grep -c 'systemctl restart containerd-ocisaas' "$CALLS")" = 1 ] \
+  && [ -x "$ROOT/usr/local/lib/oci-saas/bin/containerd" ] && grep -qx 'ExecStart=/usr/local/lib/oci-saas/bin/containerd --config /etc/oci-saas/containerd.toml' "$DROPIN" \
+  && [ "$(readlink "$ROOT/proc/5151/exe")" = /usr/local/lib/oci-saas/bin/containerd ] && [ ! -e "$ROOT/usr/bin/containerd" ] && grep -q 'running pods keep running' "$tmp/out" && grep -q 'removed /usr/bin/containerd' "$tmp/out" \
+  && ok "runtime: the pinned containerd moves from /usr/bin into the runtime's own directory with one containerd-ocisaas restart, and the unowned copy in /usr/bin goes" || { cat "$tmp/out" "$CALLS"; bad "runtime migration"; }
+: >"$CALLS"; NCS_CHECK NCS_CONTAINERD_VERSION=2.2.10 && mig_apply && [ ! -s "$CALLS" ] && ok "runtime: once moved, the check is clean and an apply changes nothing" || { cat "$tmp/out" "$CALLS"; bad "runtime migration idempotent"; }
+# a newly pinned containerd: the same move, with the new binary put in place beside the running one through a rename
+printf '#!/bin/sh\necho "containerd github.com/containerd/containerd/v2 v2.3.1"\n' >"$OCI/cd/bin/containerd"; tar -C "$OCI/cd" -czf "$OCI/containerd-2.3.1.tar.gz" bin
+: >"$CALLS"; env SSHD_ROOT=no SSHD_PASS=no $RT NCS_CONTAINERD_TARBALL=$OCI/containerd-2.3.1.tar.gz NCS_CONTAINERD_VERSION=2.3.1 NCS_RUNTIME_ROOT_FINGERPRINT=$GOODFP sh "$here/bootstrap.sh" nuit-container-service >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "containerd upgrade"; }
+grep -q 'done    oci_saas_runtime' "$tmp/out" && ! grep -q 'install.sh' "$CALLS" && [ "$(containerd_v="$("$ROOT/usr/local/lib/oci-saas/bin/containerd" --version)"; echo "${containerd_v##* }")" = v2.3.1 ] && [ "$(grep -c 'systemctl restart containerd-ocisaas' "$CALLS")" = 1 ] \
+  && ok "runtime: a newly pinned containerd replaces the one in the runtime's own directory, with one restart" || { cat "$tmp/out" "$CALLS"; bad "containerd upgrade"; }
+# a tarball that is not the pinned version changes nothing
+: >"$CALLS"; env SSHD_ROOT=no SSHD_PASS=no $RT NCS_CONTAINERD_VERSION=2.4.0 NCS_RUNTIME_ROOT_FINGERPRINT=$GOODFP sh "$here/bootstrap.sh" nuit-container-service >"$tmp/out" 2>&1 && bad "a containerd tarball of another version was used"
+grep -q 'the containerd tarball holds 2.2.10, not the pinned 2.4.0: nothing was changed' "$tmp/out" && ! grep -q 'systemctl restart' "$CALLS" && ok "runtime: a containerd tarball that is not the pinned version changes nothing" || { cat "$tmp/out" "$CALLS"; bad "containerd wrong tarball"; }
+printf '#!/bin/sh\necho "containerd github.com/containerd/containerd/v2 v2.2.10"\n' >"$OCI/cd/bin/containerd"; cp "$OCI/cd/bin/containerd" "$ROOT/usr/local/lib/oci-saas/bin/containerd"
+rm -f "$STATE/model-exe" "$STATE/mainpid-containerd-ocisaas"; rm -rf "$ROOT/proc/5151"; touch "$STATE/enabled-docker"
 # a newly pinned bundle whose install.sh has no --keep-policy (older bundles): the node's current policy is carried over and the service restarted
 mkdir -p "$ROOT/var/lib/oci-saas/policy"; echo '{"version":1}' >"$ROOT/var/lib/oci-saas/policy/policy.json"; echo sig >"$ROOT/var/lib/oci-saas/policy/policy.json.sig"
 : >"$CALLS"; env SSHD_ROOT=no SSHD_PASS=no NCS_RUNTIME_BUNDLE=$OCI/bundle.tar.gz NCS_CONTAINERD_TARBALL=$OCI/containerd.tar.gz NCS_CRICTL_TARBALL=$OCI/crictl.tar.gz NCS_RUNTIME_BUNDLE_SHA256=newer NCS_RUNTIME_ROOT_FINGERPRINT=$GOODFP sh "$here/bootstrap.sh" nuit-container-service >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "upgrade failed"; }

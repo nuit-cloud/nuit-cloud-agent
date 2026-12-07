@@ -267,7 +267,7 @@ func TestAProfileApplyThatCarriesTheRuntimeStagesItAndHandsItToTheScripts(t *tes
 	r := withProfiles(f)
 	r.Runtime = st
 	rep := r.Run(context.Background(), runtimeTask("profile-apply"))
-	if rep.Status != "done" || st.staged != 1 || st.cleaned != 1 || len(f.env) != 1 || f.env[0] != "NCS_RUNTIME_BUNDLE=/stage/bundle" {
+	if rep.Status != "done" || st.staged != 1 || st.cleaned != 1 || strings.Join(f.env, "|") != "NCS_RUNTIME_BUNDLE=/stage/bundle|NCS_CONTAINERD_VERSION=2.2.10" {
 		t.Errorf("%+v staged=%d cleaned=%d env=%v", rep, st.staged, st.cleaned, f.env)
 	}
 }
@@ -282,14 +282,22 @@ func TestAFailedStageStopsTheApplyBeforeAnythingRuns(t *testing.T) {
 	}
 }
 
-func TestACheckNeedsNoDownloadButKnowsWhichBundleIsPinned(t *testing.T) {
+func TestACheckNeedsNoDownloadButKnowsWhichBundleAndContainerdArePinned(t *testing.T) {
 	f := &fakeProfiles{}
 	st := &fakeStager{}
 	r := withProfiles(f)
 	r.Runtime = st
 	r.Run(context.Background(), runtimeTask("profile-check"))
-	if st.staged != 0 || len(f.env) != 1 || f.env[0] != "NCS_RUNTIME_BUNDLE_SHA256="+strings.Repeat("a", 64) {
+	if st.staged != 0 || strings.Join(f.env, "|") != "NCS_RUNTIME_BUNDLE_SHA256="+strings.Repeat("a", 64)+"|NCS_CONTAINERD_VERSION=2.2.10" {
 		t.Errorf("staged=%d env=%v", st.staged, f.env)
+	}
+	// a containerd version that is not a plain version never reaches the scripts; the check still runs on the bundle alone
+	f2 := &fakeProfiles{}
+	task := runtimeTask("profile-check")
+	task.Params["runtime"].(map[string]any)["containerdVersion"] = "2.2.10; reboot"
+	withProfiles(f2).Run(context.Background(), task)
+	if strings.Join(f2.env, "|") != "NCS_RUNTIME_BUNDLE_SHA256="+strings.Repeat("a", 64) {
+		t.Errorf("env=%v", f2.env)
 	}
 }
 

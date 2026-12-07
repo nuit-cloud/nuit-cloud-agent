@@ -278,9 +278,14 @@ func (r Runner) profile(ctx context.Context, task *taskverify.Task) client.Repor
 		}
 		defer cleanup()
 		env = append(env, staged...)
+		// the runtime's containerd must be the pinned version (nuit-cloud/nuit-cloud#251)
+		env = append(env, "NCS_CONTAINERD_VERSION="+params.ContainerdVersion)
 	} else if ok {
-		// a check needs no files: it only asks whether what is installed is healthy
+		// a check needs no files: it only asks whether what is installed is healthy, from the pinned bundle and containerd version
 		env = append(env, "NCS_RUNTIME_BUNDLE_SHA256="+stringParam(raw, "bundleSha256"))
+		if params, err := runtimeinstall.ParseParams(raw); err == nil {
+			env = append(env, "NCS_CONTAINERD_VERSION="+params.ContainerdVersion)
+		}
 	}
 	scrub := func(s string) string { return s }
 	if raw, ok := task.Params["controlPlane"]; ok || name == controlPlaneProfile {
