@@ -657,6 +657,57 @@ func TestThePlatformNetworkReachesTheScriptsAndBadPartsAreRefused(t *testing.T) 
 	}
 }
 
+// Docker for Nuit Platform Services (nuit-cloud/nuit-cloud#251): the memory cap of the platform's containers reaches the scripts as
+// NCS_PLATFORM_DOCKER_MEMORY_MAX, a systemd size of at least 256M; the profile runs only with it, and it goes with that profile only.
+func TestThePlatformDockerSettingsReachTheScriptsAndBadOnesAreRefused(t *testing.T) {
+	for _, size := range []string{"6G", "256M", "262144K", "268435456", "1T"} {
+		for _, name := range []string{"profile-apply", "profile-check"} {
+			f := &fakeProfiles{res: profiles.Result{Features: []profiles.Feature{{Name: "ncs_platform_docker", Status: "applied"}}}}
+			task := &taskverify.Task{Name: name, TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-platform-services", "platformDocker": map[string]any{"memoryMax": size}}}
+			if rep := withProfiles(f).Run(context.Background(), task); rep.Status != "done" || strings.Join(f.env, "|") != "NCS_PLATFORM_DOCKER_MEMORY_MAX="+size {
+				t.Errorf("%s %s: %+v env=%v", name, size, rep, f.env)
+			}
+		}
+	}
+	for name, v := range map[string]any{
+		"no unit too small":   "6",
+		"255M":                "255M",
+		"lower case":          "6g",
+		"a fraction":          "1.5G",
+		"a percentage":        "50%",
+		"infinity":            "infinity",
+		"a space":             "6 G",
+		"a leading zero":      "06G",
+		"zero":                "0",
+		"hostile":             "6G; reboot",
+		"a newline":           "6G\nNCS_X=1",
+		"too large":           "999999999999999T",
+		"a number":            float64(6442450944),
+		"empty":               "",
+		"bytes with a suffix": "6GB",
+	} {
+		f := &fakeProfiles{}
+		task := &taskverify.Task{Name: "profile-apply", TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-platform-services", "platformDocker": map[string]any{"memoryMax": v}}}
+		if rep := withProfiles(f).Run(context.Background(), task); rep.Status != "failed" || len(f.calls) != 0 {
+			t.Errorf("%s: %+v calls=%v", name, rep, f.calls)
+		}
+	}
+	for name, params := range map[string]map[string]any{
+		"absent":          {"profile": "nuit-platform-services"},
+		"null":            {"profile": "nuit-platform-services", "platformDocker": nil},
+		"a list":          {"profile": "nuit-platform-services", "platformDocker": []any{map[string]any{"memoryMax": "6G"}}},
+		"no memoryMax":    {"profile": "nuit-platform-services", "platformDocker": map[string]any{}},
+		"another key":     {"profile": "nuit-platform-services", "platformDocker": map[string]any{"memoryMax": "6G", "user": "root"}},
+		"another profile": {"profile": "nuit-container-service", "platformDocker": map[string]any{"memoryMax": "6G"}},
+	} {
+		f := &fakeProfiles{}
+		task := &taskverify.Task{Name: "profile-check", TimeoutSeconds: 30, Params: params}
+		if rep := withProfiles(f).Run(context.Background(), task); rep.Status != "failed" || len(f.calls) != 0 {
+			t.Errorf("%s: %+v calls=%v", name, rep, f.calls)
+		}
+	}
+}
+
 func TestTheKeysThePlatformNamesReachTheScriptsAndBadOnesAreRefused(t *testing.T) {
 	fp := "SHA256:" + strings.Repeat("A", 43)
 	f := &fakeProfiles{}

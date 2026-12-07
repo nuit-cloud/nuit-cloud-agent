@@ -275,6 +275,17 @@ func (r Runner) profile(ctx context.Context, task *taskverify.Task) client.Repor
 		}
 		env = append(env, psnEnv...)
 	}
+	if raw, ok := task.Params["platformDocker"]; ok || name == platformServicesProfile {
+		if name != platformServicesProfile {
+			return client.Report{Status: "failed", ExitCode: &one, Output: "platformDocker belongs to the " + platformServicesProfile + " profile only"}
+		}
+		m, _ := raw.(map[string]any)
+		pdEnv, err := platformDockerEnvironment(m)
+		if err != nil {
+			return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+		}
+		env = append(env, pdEnv...)
+	}
 	if raw, ok := task.Params["runtime"].(map[string]any); ok && apply {
 		if r.Runtime == nil {
 			return client.Report{Status: "failed", ExitCode: &one, Output: "this agent cannot install the runtime"}
@@ -366,6 +377,10 @@ const controlPlaneProfile = "nuit-cloud-control-plane"
 
 // platformNetworkProfile puts a machine on the platform services network (nuit-cloud/nuit-cloud#251); it runs only with platformNetwork.
 const platformNetworkProfile = "nuit-cloud-platform-network"
+
+// platformServicesProfile installs Docker for Nuit Platform Services beside the runtime (nuit-cloud/nuit-cloud#251); it runs only with
+// platformDocker.
+const platformServicesProfile = "nuit-platform-services"
 
 // ControlPlaneProvisioner reads the platform's services configuration and, for an apply, writes it to root-only files
 // (controlplane.Provisioner; injectable so tests touch no real machine). It returns the non-secret environment for the scripts and a
@@ -898,6 +913,40 @@ func platformNetworkEnvironment(raw map[string]any, platformURL string) ([]strin
 	}
 	return []string{"NCS_PSN_ID=" + strconv.Itoa(id), "NCS_PSN_ADDRESS=" + addr.String(), "NCS_PSN_PREFIX=" + strconv.Itoa(prefix),
 		"NCS_PSN_GATEWAY=" + gateway.String(), "NCS_PLATFORM_URL=" + platformURL}, nil
+}
+
+// memorySize is a systemd size as the ncs_platform_docker feature takes it: a whole number of bytes, or of K, M, G or T (powers of 1024).
+var memorySize = regexp.MustCompile(`^([1-9][0-9]{0,14})([KMGT]?)$`)
+
+// minPlatformDockerMemory is the smallest cap the platform's containers may be given together (a typo such as "6" would starve them).
+const minPlatformDockerMemory = 256 << 20
+
+// platformDockerEnvironment turns the signed Docker settings of the nuit-platform-services profile (`platformDocker`,
+// nuit-cloud/nuit-cloud#251) into what the ncs_platform_docker feature reads: exactly {memoryMax}, a systemd size of at least 256M (the
+// MemoryMax of nuit-platform-services.slice, which every platform container runs under).
+func platformDockerEnvironment(raw map[string]any) ([]string, error) {
+	if raw == nil {
+		return nil, errors.New("the " + platformServicesProfile + " profile needs platformDocker: {memoryMax}")
+	}
+	for k := range raw {
+		if k != "memoryMax" {
+			return nil, fmt.Errorf("platformDocker has a key it should not (%q)", k)
+		}
+	}
+	s, _ := raw["memoryMax"].(string)
+	m := memorySize.FindStringSubmatch(s)
+	if m == nil {
+		return nil, fmt.Errorf("platformDocker's memoryMax %q is not a size such as 6G (a whole number, then K, M, G or T)", s)
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	shift := map[string]uint{"": 0, "K": 10, "M": 20, "G": 30, "T": 40}[m[2]]
+	if err != nil || n > (1<<62)>>shift {
+		return nil, fmt.Errorf("platformDocker's memoryMax %q is too large", s)
+	}
+	if n<<shift < minPlatformDockerMemory {
+		return nil, fmt.Errorf("platformDocker's memoryMax %q is less than 256M", s)
+	}
+	return []string{"NCS_PLATFORM_DOCKER_MEMORY_MAX=" + s}, nil
 }
 
 var sshFingerprint = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`)

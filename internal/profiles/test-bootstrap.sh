@@ -2500,4 +2500,201 @@ done
 rm -f "$STATE"/h-* "$STATE"/pkg-nginx "$STATE"/policy-rc-seen; unset NCS_INGRESS_REVISION NCS_INGRESS_CONF_DIR NCS_INGRESS_CERT_ROOT NCS_INGRESS_CONTAINER NCS_INGRESS_STAGE
 for c in systemctl apt-get docker ip ss; do cp -p "$tmp/$c.orig23" "$tmp/bin/$c"; done; rm -f "$tmp/bin/nginx"
 export ROOT="$OLDROOT23"
+
+# 24. ncs_platform_docker (nuit-platform-services, nuit-cloud/nuit-cloud#251): Debian's docker.io for the platform's own services beside the
+# runtime. Refused while the runtime's containerd is still at /usr/bin; then, in this order: ip_forward persisted and on, the slice and the
+# boot order, docker.io installed without starting, daemon.json (the profile's own), Docker started, containerd-ocisaas restarted once so the
+# runtime's firewall.sh adds its DOCKER-USER rules after Docker's; and the runtime still on its own containerd afterwards. A model: Docker
+# makes its DOCKER-USER chain when it starts, a containerd-ocisaas start runs firewall.sh (its two rules, when the chain is there) from what
+# its drop-in names (/proc/7070/exe), and the package starts Docker on install unless policy-rc.d says no.
+PSD_STUBS="systemctl apt-get dpkg id usermod sysctl iptables sleep dockerd"
+for c in $PSD_STUBS; do [ ! -e "$tmp/bin/$c" ] || cp -p "$tmp/bin/$c" "$tmp/$c.orig24"; done
+cat >"$tmp/bin/systemctl" <<'STUB'
+#!/bin/sh
+case "$1" in is-active|is-enabled|show) ;; *) echo "systemctl $*" >>"$CALLS";; esac
+start_unit() {
+  case "$1" in
+    docker) cp "$ROOT/etc/docker/daemon.json" "$STATE/d-json-at-start" 2>/dev/null || : >"$STATE/d-json-at-start"; touch "$STATE/d-chain";;
+    containerd-ocisaas)
+      exe="$(sed -n 's/^ExecStart=\([^ ]*\) .*/\1/p' "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf" 2>/dev/null | tail -n 1)"
+      ln -sfn "${exe:-/usr/bin/containerd}" "$ROOT/proc/7070/exe"
+      if [ -e "$STATE/d-ocisaas-fails" ]; then rm -f "$STATE/d-active-containerd-ocisaas"; return 0; fi
+      [ ! -e "$STATE/d-chain" ] || touch "$STATE/d-rule-i" "$STATE/d-rule-o";;
+  esac
+  touch "$STATE/d-active-$1"
+}
+case "$1" in
+  daemon-reload) sed -n 's/^MemoryMax=//p' "$ROOT/etc/systemd/system/nuit-platform-services.slice" >"$STATE/d-memmax-raw" 2>/dev/null;;
+  enable) touch "$STATE/d-enabled-$2";;
+  start|restart) start_unit "$2";;
+  is-active) shift; [ "$1" = --quiet ] && shift; [ -e "$STATE/d-active-$1" ]; exit $?;;
+  is-enabled) shift; [ "$1" = --quiet ] && shift; [ -e "$STATE/d-enabled-$1" ]; exit $?;;
+  show) for a in "$@"; do u="$a"; done
+    case "$u" in
+      containerd-ocisaas) echo 7070;;
+      nuit-platform-services.slice) if [ -s "$STATE/d-memmax-raw" ]; then awk '{n = $0; m = 1; s = substr(n, length(n)); if (s ~ /[KMGT]/) {n = substr(n, 1, length(n) - 1); m = 1024 ^ index("KMGT", s)} printf "%.0f\n", n * m}' "$STATE/d-memmax-raw"; else echo infinity; fi;;
+      *) echo 0;;
+    esac;;
+esac
+exit 0
+STUB
+cat >"$tmp/bin/apt-get" <<'STUB'
+#!/bin/sh
+echo "apt-get $* (DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-})" >>"$CALLS"
+case " $* " in *" install "*" docker.io "*)
+  if [ -e "$STATE/d-apt-fail" ]; then echo "E: Unable to locate package docker.io" >&2; exit 100; fi
+  [ ! -e "$ROOT/usr/sbin/policy-rc.d" ] || touch "$STATE/d-rcd-seen"
+  [ ! -e "$ROOT/etc/sysctl.d/60-nuit-cloud-ip-forward.conf" ] || [ "$(cat "$ROOT/proc/sys/net/ipv4/ip_forward")" != 1 ] || touch "$STATE/d-forward-before-install"
+  printf '#!/bin/sh\necho "containerd github.com/containerd/containerd 1.7.24"\n' >"$ROOT/usr/bin/containerd"; chmod +x "$ROOT/usr/bin/containerd"
+  touch "$STATE/pkg-docker.io" "$STATE/pkg-containerd"
+  [ -e "$ROOT/usr/sbin/policy-rc.d" ] || touch "$STATE/d-active-docker" "$STATE/d-chain" "$STATE/d-started-by-package";;
+esac
+exit 0
+STUB
+chmod +x "$tmp/bin/systemctl" "$tmp/bin/apt-get"
+stub dpkg 'case "$1" in -s|-S) [ -e "$STATE/pkg-$2" ];; *) exit 1;; esac'
+stub id 'case "$*" in "-nG nuitcloud") cat "$STATE/d-groups" 2>/dev/null || echo nuitcloud;; nuitcloud) exit 0;; *) /usr/bin/id "$@";; esac'
+stub usermod 'echo "usermod $*" >>"$CALLS"; echo "nuitcloud docker" >"$STATE/d-groups"'
+stub sysctl 'echo "sysctl $*" >>"$CALLS"; for a in "$@"; do case "$a" in net.ipv4.ip_forward=*) echo "${a#*=}" >"$ROOT/proc/sys/net/ipv4/ip_forward";; esac; done'
+stub iptables 'case "$*" in
+  "-w 5 -nL DOCKER-USER") [ -e "$STATE/d-chain" ];;
+  "-w 5 -C DOCKER-USER -i ocisaas0 -j ACCEPT") [ -e "$STATE/d-rule-i" ];;
+  "-w 5 -C DOCKER-USER -o ocisaas0 -j ACCEPT") [ -e "$STATE/d-rule-o" ];;
+  *) echo "iptables $*" >>"$CALLS";;
+esac'
+stub dockerd 'case "$1" in --help) echo "      --validate    Validate daemon configuration and exit";; --validate) echo "dockerd $*" >>"$CALLS"; [ ! -e "$STATE/d-invalid" ] || { echo "unable to configure the Docker daemon with file x: invalid" >&2; exit 1; };; esac; exit 0'
+stub sleep 'true'
+OLDROOT24="$ROOT"; export ROOT="$tmp/psdroot"; rm -rf "$tmp/psdroot" "$STATE"/d-* "$STATE"/pkg-*
+mkdir -p "$ROOT/usr/local/bin" "$ROOT/usr/bin" "$ROOT/run/oci-saas" "$ROOT/etc/oci-saas" "$ROOT/proc/7070" "$ROOT/proc/sys/net/ipv4" "$ROOT/etc/systemd/system/containerd-ocisaas.service.d"
+printf '#!/bin/sh\n' >"$ROOT/usr/local/bin/crictl-ocisaas"; chmod +x "$ROOT/usr/local/bin/crictl-ocisaas"; : >"$ROOT/run/oci-saas/containerd.sock"
+echo 'root 00112233' >"$ROOT/etc/oci-saas/artifacts.pub"; cp "$ROOT/etc/oci-saas/artifacts.pub" "$ROOT/etc/oci-saas/policy.pub"; echo 0 >"$ROOT/proc/sys/net/ipv4/ip_forward"
+touch "$STATE/d-active-containerd-ocisaas"
+# an older agent's runtime: the pinned 2.x at /usr/bin/containerd, running from there
+cp "$OCI/cd/bin/containerd" "$ROOT/usr/bin/containerd"; ln -sfn /usr/bin/containerd "$ROOT/proc/7070/exe"
+psd_run() { env NCS_PLATFORM_DOCKER_MEMORY_MAX="${PSD_MEM-6G}" sh "$here/bootstrap.sh" nuit-platform-services "$@" >"$tmp/out" 2>&1; }
+pline() { grep -n "$1" "$CALLS" | head -n 1 | cut -d: -f1; }
+pcount() { n="$(grep -c "$1" "$CALLS" || true)"; echo "$n"; }
+PSDJSON="$ROOT/etc/docker/daemon.json"; PSDSLICE="$ROOT/etc/systemd/system/nuit-platform-services.slice"
+want_json='{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "bip": "172.30.0.1/24",
+  "default-address-pools": [ { "base": "172.30.128.0/17", "size": 24 } ],
+  "ip": "127.0.0.1",
+  "iptables": true,
+  "exec-opts": [ "native.cgroupdriver=systemd" ],
+  "cgroup-parent": "nuit-platform-services.slice",
+  "live-restore": true
+}'
+
+before="$(snap)"; : >"$CALLS"
+psd_run --check && bad "platform docker: the check passed with the runtime's containerd at /usr/bin"
+grep -q 'DRIFT   ncs_platform_docker' "$tmp/out" && grep -q "refused: the runtime's containerd is not in its own directory yet (it is not in /usr/local/lib/oci-saas/bin" "$tmp/out" && [ ! -s "$CALLS" ] \
+  || { cat "$tmp/out" "$CALLS"; bad "platform docker refusal check"; }
+psd_run && bad "platform docker: applied with the runtime's containerd at /usr/bin"
+grep -q 'MANUAL  ncs_platform_docker' "$tmp/out" && grep -q 'Apply nuit-container-service first' "$tmp/out" && [ ! -s "$CALLS" ] && [ "$before" = "$(snap)" ] && [ ! -e "$STATE/pkg-docker.io" ] \
+  && ok "platform docker: refused, changing nothing, while the runtime's containerd is still at /usr/bin/containerd" || { cat "$tmp/out" "$CALLS"; bad "platform docker refusal"; }
+# the runtime moved into its own directory (as nuit-container-service does)
+mkdir -p "$ROOT/usr/local/lib/oci-saas/bin"; mv "$ROOT/usr/bin/containerd" "$ROOT/usr/local/lib/oci-saas/bin/containerd"
+printf '[Service]\nExecStart=\nExecStart=/usr/local/lib/oci-saas/bin/containerd --config /etc/oci-saas/containerd.toml\n' >"$ROOT/etc/systemd/system/containerd-ocisaas.service.d/10-dedicated-containerd.conf"
+ln -sfn /usr/local/lib/oci-saas/bin/containerd "$ROOT/proc/7070/exe"
+# without the memory cap, or with one that is not a size of at least 256M, nothing is done
+for m in '' 6 6g 255M 50%; do
+  before="$(snap)"; : >"$CALLS"
+  PSD_MEM="$m" psd_run && bad "platform docker: applied with memory cap '$m'"
+  grep -q 'MANUAL  ncs_platform_docker' "$tmp/out" && grep -q 'memory cap' "$tmp/out" && [ ! -s "$CALLS" ] && [ "$before" = "$(snap)" ] || { cat "$tmp/out" "$CALLS"; bad "platform docker memory '$m'"; }
+done
+unset PSD_MEM   # (a variable set for one call of a shell function stays set after it)
+ok "platform docker: without a memory cap of at least 256M (absent, 6, 6g, 255M, 50%) nothing is done"
+# Docker CE's packages are a person's to remove
+touch "$STATE/pkg-containerd.io"; before="$(snap)"; : >"$CALLS"
+psd_run && bad "platform docker: went ahead beside Docker CE"
+grep -q 'MANUAL  ncs_platform_docker' "$tmp/out" && grep -q "Docker CE's containerd.io is installed here" "$tmp/out" && [ ! -s "$CALLS" ] && [ "$before" = "$(snap)" ] \
+  && ok "platform docker: a machine with Docker CE's containerd.io is left to a person, changing nothing" || { cat "$tmp/out" "$CALLS"; bad "platform docker Docker CE"; }
+rm -f "$STATE/pkg-containerd.io"
+
+# a fresh install, in order
+: >"$CALLS"
+psd_run --check && bad "platform docker: a machine without Docker passed the check"
+grep -q 'DRIFT   ncs_platform_docker' "$tmp/out" && grep -q "Debian's docker.io is not installed" "$tmp/out" && [ ! -s "$CALLS" ] || { cat "$tmp/out" "$CALLS"; bad "platform docker fresh check"; }
+psd_run || { cat "$tmp/out" "$CALLS"; bad "platform docker fresh apply"; }
+grep -q 'done    ncs_platform_docker' "$tmp/out" || { cat "$tmp/out"; bad "platform docker fresh apply result"; }
+[ "$(pline 'sysctl -q -w net.ipv4.ip_forward=1')" -lt "$(pline 'apt-get install')" ] && [ -e "$STATE/d-forward-before-install" ] \
+  && [ "$(pline 'systemctl daemon-reload')" -lt "$(pline 'apt-get install')" ] && [ "$(pline 'apt-get install')" -lt "$(pline 'dockerd --validate')" ] \
+  && [ "$(pline 'dockerd --validate')" -lt "$(pline 'systemctl start docker')" ] && [ "$(pline 'systemctl start docker')" -lt "$(pline 'usermod')" ] \
+  && [ "$(pline 'usermod')" -lt "$(pline 'systemctl restart containerd-ocisaas')" ] && [ "$(pcount 'systemctl restart containerd-ocisaas')" = 1 ] \
+  && ok "platform docker: in order: ip_forward persisted and on, the slice loaded, docker.io installed, daemon.json checked, Docker started, the login added, containerd-ocisaas restarted once" \
+  || { cat "$CALLS"; bad "platform docker order"; }
+grep -qx 'net.ipv4.ip_forward = 1' "$ROOT/etc/sysctl.d/60-nuit-cloud-ip-forward.conf" && [ "$(cat "$ROOT/proc/sys/net/ipv4/ip_forward")" = 1 ] \
+  && ok "platform docker: ip_forward is on and persisted in /etc/sysctl.d before Docker exists" || bad "platform docker ip_forward"
+grep -q 'apt-get install -y -qq docker.io (DEBIAN_FRONTEND=noninteractive)' "$CALLS" && ! grep -q 'docker-ce\|containerd\.io' "$CALLS" && [ -e "$STATE/d-rcd-seen" ] && [ ! -e "$ROOT/usr/sbin/policy-rc.d" ] && [ ! -e "$STATE/d-started-by-package" ] \
+  && ok "platform docker: Debian's docker.io is installed, non-interactively, without the package starting Docker" || { cat "$CALLS"; bad "platform docker install"; }
+[ "$(cat "$PSDJSON")" = "$want_json" ] && [ "$(cat "$STATE/d-json-at-start")" = "$want_json" ] \
+  && ok "platform docker: Docker first starts with the profile's daemon.json (log cap, 172.30/16 bridge and pools, 127.0.0.1, iptables, the slice, live-restore)" || { cat "$PSDJSON"; bad "platform docker daemon.json"; }
+grep -qx 'MemoryMax=6G' "$PSDSLICE" && grep -qx '\[Slice\]' "$PSDSLICE" && [ "$(systemctl show -p MemoryMax --value nuit-platform-services.slice)" = 6442450944 ] \
+  && ok "platform docker: nuit-platform-services.slice caps the containers at MemoryMax=6G, loaded by systemd" || { cat "$PSDSLICE"; bad "platform docker slice"; }
+grep -qx 'After=docker.service' "$ROOT/etc/systemd/system/containerd-ocisaas.service.d/30-nuit-after-docker.conf" && ok "platform docker: containerd-ocisaas is ordered after docker.service at boot" || bad "platform docker boot order"
+grep -q 'usermod -aG docker nuitcloud' "$CALLS" && [ -e "$STATE/d-enabled-docker" ] && [ -e "$STATE/d-active-docker" ] && ok "platform docker: Docker is enabled and running, and the platform's login is in the docker group" || { cat "$CALLS"; bad "platform docker group"; }
+[ -e "$STATE/d-rule-i" ] && [ -e "$STATE/d-rule-o" ] && [ "$(readlink "$ROOT/proc/7070/exe")" = /usr/local/lib/oci-saas/bin/containerd ] && [ -e "$STATE/d-active-containerd-ocisaas" ] \
+  && "$ROOT/usr/local/lib/oci-saas/bin/containerd" --version | grep -q 'v2.2.10' && "$ROOT/usr/bin/containerd" --version | grep -q '1.7.24' \
+  && ok "platform docker: afterwards the runtime is active on its own containerd 2.x, Docker's 1.7 is at /usr/bin, and the runtime's DOCKER-USER rules follow Docker's" || { cat "$tmp/out"; bad "platform docker runtime after"; }
+: >"$CALLS"; psd_run --check && psd_run && ! grep -q applying "$tmp/out" && [ ! -s "$CALLS" ] && ok "platform docker: then the check is clean and a second apply changes nothing" || { cat "$tmp/out" "$CALLS"; bad "platform docker idempotent"; }
+
+# daemon.json is the profile's: an edit is drift, and the apply puts it back (keeping the edit), restarts Docker and then the runtime once
+printf '{ "debug": true }\n' >"$PSDJSON"; : >"$CALLS"
+psd_run --check && bad "platform docker: an edited daemon.json passed"
+grep -q 'DRIFT   ncs_platform_docker' "$tmp/out" && grep -q '/etc/docker/daemon.json differs from this profile' "$tmp/out" && [ ! -s "$CALLS" ] || { cat "$tmp/out" "$CALLS"; bad "platform docker json drift"; }
+touch "$STATE/d-invalid"
+psd_run && bad "platform docker: a configuration dockerd refuses was written"
+grep -q 'FAILED  ncs_platform_docker' "$tmp/out" && grep -q 'dockerd does not accept the configuration' "$tmp/out" && grep -q debug "$PSDJSON" && [ ! -e "$PSDJSON.nuit-new" ] && [ "$(pcount 'systemctl restart')" = 0 ] \
+  && ok "platform docker: a configuration dockerd --validate refuses is not written, and nothing is restarted" || { cat "$tmp/out" "$CALLS"; bad "platform docker validate"; }
+rm -f "$STATE/d-invalid"; : >"$CALLS"
+psd_run || { cat "$tmp/out" "$CALLS"; bad "platform docker json repair"; }
+[ "$(cat "$PSDJSON")" = "$want_json" ] && grep -q debug "$PSDJSON.nuit-replaced" && [ "$(pcount 'systemctl restart docker')" = 1 ] && [ "$(pcount 'systemctl restart containerd-ocisaas')" = 1 ] \
+  && [ "$(pline 'systemctl restart docker')" -lt "$(pline 'systemctl restart containerd-ocisaas')" ] && [ "$(pcount 'apt-get')" = 0 ] && [ "$(readlink "$ROOT/proc/7070/exe")" = /usr/local/lib/oci-saas/bin/containerd ] \
+  && ok "platform docker: an edited daemon.json is drift, replaced (the edit kept as daemon.json.nuit-replaced), Docker restarted, then containerd-ocisaas once, still on its own containerd" || { cat "$tmp/out" "$CALLS"; bad "platform docker json repair result"; }
+psd_run --check || { cat "$tmp/out"; bad "platform docker check after json repair"; }
+
+# a new memory cap: the slice is rewritten and loaded, and nothing else restarts
+: >"$CALLS"; PSD_MEM=8G psd_run --check && bad "platform docker: a new memory cap passed"
+grep -q 'nuit-platform-services.slice is not capped at MemoryMax=8G' "$tmp/out" || { cat "$tmp/out"; bad "platform docker slice drift"; }
+PSD_MEM=8G psd_run || { cat "$tmp/out" "$CALLS"; bad "platform docker slice apply"; }
+grep -qx 'MemoryMax=8G' "$PSDSLICE" && grep -qx 'systemctl daemon-reload' "$CALLS" && [ "$(pcount 'systemctl restart')" = 0 ] && [ "$(pcount 'systemctl start')" = 0 ] && PSD_MEM=8G psd_run --check \
+  && ok "platform docker: a new memory cap rewrites the slice and reloads systemd, restarting nothing" || { cat "$tmp/out" "$CALLS"; bad "platform docker slice apply result"; }
+# the slice's file edited by hand, or not loaded, is drift
+sed 's/MemoryMax=8G/MemoryMax=16G/' "$PSDSLICE" >"$PSDSLICE.x" && mv "$PSDSLICE.x" "$PSDSLICE"
+PSD_MEM=8G psd_run --check && bad "platform docker: an edited slice passed"
+PSD_MEM=8G psd_run && PSD_MEM=8G psd_run --check && grep -qx 'MemoryMax=8G' "$PSDSLICE" || { cat "$tmp/out"; bad "platform docker slice edit"; }
+echo 16G >"$STATE/d-memmax-raw"; PSD_MEM=8G psd_run --check && bad "platform docker: a slice systemd has not loaded passed"
+: >"$CALLS"; PSD_MEM=8G psd_run && grep -qx 'systemctl daemon-reload' "$CALLS" && PSD_MEM=8G psd_run --check \
+  && ok "platform docker: a slice file edited by hand, or one systemd has not loaded, is drift and is put right" || { cat "$tmp/out" "$CALLS"; bad "platform docker slice loaded"; }
+export PSD_MEM=8G
+
+# the login out of the docker group is drift, and is put back
+rm -f "$STATE/d-groups"; psd_run --check && bad "platform docker: the login out of the docker group passed"
+grep -q 'nuitcloud is not in the docker group' "$tmp/out" || { cat "$tmp/out"; bad "platform docker group drift"; }
+: >"$CALLS"; psd_run && grep -q 'usermod -aG docker nuitcloud' "$CALLS" && [ "$(pcount 'systemctl restart')" = 0 ] && psd_run --check \
+  && ok "platform docker: the login out of the docker group is drift, and is added back without restarting anything" || { cat "$tmp/out" "$CALLS"; bad "platform docker group repair"; }
+
+# the runtime's DOCKER-USER rules gone (a reboot before the boot order was there): drift, and containerd-ocisaas restarted once
+rm -f "$STATE/d-rule-i" "$STATE/d-rule-o"; : >"$CALLS"
+psd_run --check && bad "platform docker: DOCKER-USER without the runtime's rules passed"
+grep -q "the runtime's rules for ocisaas0 are not in Docker's DOCKER-USER chain" "$tmp/out" && [ ! -s "$CALLS" ] || { cat "$tmp/out" "$CALLS"; bad "platform docker rules drift"; }
+psd_run && [ "$(pcount 'systemctl restart containerd-ocisaas')" = 1 ] && [ "$(pcount 'systemctl restart docker')" = 0 ] && [ -e "$STATE/d-rule-i" ] && psd_run --check \
+  && ok "platform docker: the runtime's DOCKER-USER rules missing is drift, and one containerd-ocisaas restart puts them back" || { cat "$tmp/out" "$CALLS"; bad "platform docker rules repair"; }
+# a runtime that does not come back after that restart fails the apply
+rm -f "$STATE/d-rule-i" "$STATE/d-rule-o"; touch "$STATE/d-ocisaas-fails"; : >"$CALLS"
+psd_run && bad "platform docker: a runtime that did not come back was accepted"
+grep -q 'FAILED  ncs_platform_docker' "$tmp/out" && grep -q 'containerd-ocisaas did not come back' "$tmp/out" && ok "platform docker: a containerd-ocisaas that does not come back after its restart fails the apply" || { cat "$tmp/out"; bad "platform docker runtime down"; }
+rm -f "$STATE/d-ocisaas-fails"; touch "$STATE/d-active-containerd-ocisaas"; psd_run || { cat "$tmp/out"; bad "platform docker after the runtime came back"; }
+# the runtime put back on /usr/bin/containerd by someone after Docker is there: the check says so, and the apply changes nothing
+ln -sfn /usr/bin/containerd "$ROOT/proc/7070/exe"; before="$(snap)"; : >"$CALLS"
+psd_run --check && bad "platform docker: a runtime started from Docker's containerd passed"
+grep -q 'the running containerd-ocisaas was started from /usr/bin/containerd' "$tmp/out" || { cat "$tmp/out"; bad "platform docker runtime on /usr/bin"; }
+psd_run && bad "platform docker: applied with the runtime on Docker's containerd"
+grep -q 'MANUAL  ncs_platform_docker' "$tmp/out" && [ ! -s "$CALLS" ] && [ "$before" = "$(snap)" ] \
+  && ok "platform docker: a runtime running Docker's /usr/bin/containerd is drift, and the apply changes nothing" || { cat "$tmp/out" "$CALLS"; bad "platform docker runtime on /usr/bin apply"; }
+unset PSD_MEM
+for c in $PSD_STUBS; do [ ! -e "$tmp/$c.orig24" ] || cp -p "$tmp/$c.orig24" "$tmp/bin/$c"; done
+export ROOT="$OLDROOT24"
 echo "all passed"

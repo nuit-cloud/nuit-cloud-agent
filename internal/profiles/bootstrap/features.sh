@@ -2822,3 +2822,179 @@ f_ncs_ingress_do() {
   case "${NCS_INGRESS_PROBLEMS:-0}" in 0|'') ;; *) echo "  the platform left out ${NCS_INGRESS_PROBLEMS} route(s) it could not render (the portal names them)" ;; esac
   return 0
 }
+
+# ─── Docker for the platform's own services, beside the runtime (the nuit-platform-services profile; nuit-cloud/nuit-cloud#251) ─────────
+# A Nuit Cloud Server that runs the Nuit Container Service can also run Nuit Platform Services, the platform's own services, in Docker,
+# driven by container-management's SSH+Docker connector logged in as the platform's login ($NC_USER). The two share the machine safely only
+# as follows (the research on #251, "Docker beside oci-saas"), in this order:
+# 1. The runtime's containerd must already run from its own directory (oci_saas_runtime): Debian's docker.io pulls in Debian's containerd
+#    (1.7), which ships /usr/bin/containerd, and must never replace the runtime's pinned 2.x. Until then nothing is done. Only Debian's
+#    docker.io is used: a machine with Docker CE's packages (docker-ce, containerd.io) is left to a person.
+# 2. ip_forward is persisted in /etc/sysctl.d and set before Docker is installed. Docker 26 sets the FORWARD policy to DROP when it is the one
+#    that turns ip_forward on (`ip-forward-no-drop` is Docker 28+ only, so it is not used).
+# 3. docker.io is installed without the package starting it (policy-rc.d), so Docker first starts with this feature's configuration.
+# 4. /etc/docker/daemon.json is this feature's alone: any other content is drift, and the apply keeps a copy (daemon.json.nuit-replaced) and
+#    writes its own. The log cap as elsewhere; the default bridge and the address pools in 172.30.0.0/16, a range never routed and clear of
+#    the pods' 10.89/16, the tenant VLAN 10.20/16, the networks 10.30-10.32 and 10.10.10/24; published ports on 127.0.0.1 unless a
+#    container names its address; Docker's own iptables rules (not the nftables backend); every container under PSD_SLICE through systemd's
+#    cgroup driver; live-restore, so a restart of dockerd leaves the containers running.
+# 5. Docker is enabled and started (restarted when daemon.json changed while it ran).
+# 6. containerd-ocisaas is restarted once after Docker (re)starts here, so the runtime's firewall.sh, which runs after containerd starts and
+#    only when Docker's DOCKER-USER chain exists, adds its ocisaas0 rules there after Docker's. Only containerd restarts: running pods keep
+#    running. A drop-in orders containerd-ocisaas after docker.service at boot, so this holds after a reboot too. Afterwards the runtime
+#    must be active again and still on its own containerd, or the apply fails.
+# Also: PSD_SLICE caps the platform's containers' memory together (MemoryMax from NCS_PLATFORM_DOCKER_MEMORY_MAX, a systemd size such as 6G;
+# the agent refuses the profile without it), written before Docker starts; and $NC_USER is in the docker group, so the connector runs
+# `docker` without sudo. That is root-equivalent, which the owner accepted (decision 4 on #251).
+# Out of scope, decided to be done with every firewall policy together at the end: the host firewall's split of Docker's bridges from the
+# pods' (ncs_firewall's FW_BRIDGES still takes docker0 and br-* as container bridges), DOCKER-USER rules that drop traffic to the platform
+# services network that did not arrive on its VLAN, and pods' path to platform containers.
+PSD_SLICE=nuit-platform-services.slice
+PSD_SLICE_FILE="/etc/systemd/system/$PSD_SLICE"
+PSD_SYSCTL=/etc/sysctl.d/60-nuit-cloud-ip-forward.conf
+PSD_DAEMON=/etc/docker/daemon.json
+PSD_DROPIN=/etc/systemd/system/containerd-ocisaas.service.d/30-nuit-after-docker.conf
+PSD_BIP=172.30.0.1/24
+PSD_POOL=172.30.128.0/17
+PSD_POD_BRIDGE=ocisaas0
+PSD_MANAGED='Managed by the nuit-cloud agent (ncs_platform_docker, nuit-cloud/nuit-cloud#251)'
+
+# psd_bytes <size>: a systemd size (a whole number, then K, M, G or T, powers of 1024) in bytes, as `systemctl show` prints MemoryMax
+psd_bytes() { printf '%s' "$1" | awk '{n = $0; m = 1; s = substr(n, length(n)); if (s ~ /[KMGT]/) {n = substr(n, 1, length(n) - 1); m = 1024 ^ index("KMGT", s)} printf "%.0f\n", n * m}'; }
+# the memory cap as the agent checks it: a systemd size of at least 256M
+psd_inputs_ok() {
+  printf '%s' "${NCS_PLATFORM_DOCKER_MEMORY_MAX:-}" | grep -Eq '^[1-9][0-9]{0,14}[KMGT]?$' || return 1
+  [ "$(psd_bytes "$NCS_PLATFORM_DOCKER_MEMORY_MAX" | awk '{print ($0 >= 268435456)}')" = 1 ]
+}
+psd_sysctl() { printf '# %s: Docker never sets FORWARD to DROP when ip_forward is on before it starts.\nnet.ipv4.ip_forward = 1\n' "$PSD_MANAGED"; }
+psd_slice() {
+  printf '# %s: the platform'"'"'s containers in Docker, their memory capped together.\n' "$PSD_MANAGED"
+  printf '[Unit]\nDescription=Nuit Platform Services (the platform'"'"'s own containers in Docker)\n\n[Slice]\nMemoryAccounting=yes\nMemoryMax=%s\n' "$NCS_PLATFORM_DOCKER_MEMORY_MAX"
+}
+psd_dropin() { printf '# %s: the runtime'"'"'s firewall.sh adds its DOCKER-USER rules after Docker'"'"'s.\n[Unit]\nAfter=docker.service\n' "$PSD_MANAGED"; }
+psd_daemon_json() {
+  cat <<JSON
+{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "$LOG_MAX_SIZE", "max-file": "$LOG_MAX_FILE" },
+  "bip": "$PSD_BIP",
+  "default-address-pools": [ { "base": "$PSD_POOL", "size": 24 } ],
+  "ip": "127.0.0.1",
+  "iptables": true,
+  "exec-opts": [ "native.cgroupdriver=systemd" ],
+  "cgroup-parent": "$PSD_SLICE",
+  "live-restore": true
+}
+JSON
+}
+# psd_same <file> <render function>: the file is exactly what the function writes
+psd_same() { _ps_f="$(p "$1")"; [ -f "$_ps_f" ] && "$2" | cmp -s - "$_ps_f"; }
+psd_forwarding() { [ "$(cat "$(p /proc/sys/net/ipv4/ip_forward)" 2>/dev/null)" = 1 ]; }
+# the slice's MemoryMax as systemd holds it now (the file read by a daemon-reload), when systemd says a number
+psd_memmax_live_ok() {
+  _pm="$(systemctl show -p MemoryMax --value "$PSD_SLICE" 2>/dev/null)" || _pm=
+  case "$_pm" in '' ) return 0 ;; *[!0-9]*) return 1 ;; esac
+  [ "$_pm" = "$(psd_bytes "$NCS_PLATFORM_DOCKER_MEMORY_MAX")" ]
+}
+# the runtime's two rules in Docker's DOCKER-USER chain (firewall.sh's, oci-saas packaging/dedicated); a machine with no iptables has neither
+psd_docker_user_ok() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  iptables -w 5 -nL DOCKER-USER >/dev/null 2>&1 || return 1
+  for _pd in -i -o; do iptables -w 5 -C DOCKER-USER "$_pd" "$PSD_POD_BRIDGE" -j ACCEPT >/dev/null 2>&1 || return 1; done
+}
+# psd_foreign -> a Docker CE package installed here, or nothing
+psd_foreign() { for _pk in docker-ce containerd.io; do if dpkg -s "$_pk" >/dev/null 2>&1; then echo "$_pk"; return 0; fi; done; }
+# psd_runtime_ready: the runtime is running, and from its own containerd; says why not
+psd_runtime_ready() {
+  if ! ocisaas_running; then
+    echo "  the Nuit Container Service runtime is not running here: this profile adds Docker beside it, so apply nuit-container-service first" >&2; return 1
+  fi
+  _pw="$(ocisaas_containerd_why)"
+  [ -n "$_pw" ] || return 0
+  echo "  refused: the runtime's containerd is not in its own directory yet ($_pw), and Docker's containerd package would replace it. Apply nuit-container-service first: it moves the runtime's containerd to $OCISAAS_CONTAINERD_DIR. Nothing was changed" >&2
+  return 1
+}
+
+f_ncs_platform_docker_ok() {
+  psd_inputs_ok || { echo "  the platform's memory cap for its containers (NCS_PLATFORM_DOCKER_MEMORY_MAX) was not given, or is not a size of at least 256M" >&2; return 1; }
+  psd_runtime_ready || return 1
+  _pf="$(psd_foreign)"; [ -z "$_pf" ] || { echo "  Docker CE's $_pf is installed here: this profile uses Debian's docker.io only" >&2; return 1; }
+  _pok=0
+  { psd_same "$PSD_SYSCTL" psd_sysctl && psd_forwarding; } || { echo "  ip_forward is not on, or not persisted in $PSD_SYSCTL" >&2; _pok=1; }
+  { psd_same "$PSD_SLICE_FILE" psd_slice && psd_memmax_live_ok; } || { echo "  $PSD_SLICE is not capped at MemoryMax=$NCS_PLATFORM_DOCKER_MEMORY_MAX" >&2; _pok=1; }
+  psd_same "$PSD_DROPIN" psd_dropin || { echo "  containerd-ocisaas is not ordered after docker.service ($PSD_DROPIN)" >&2; _pok=1; }
+  dpkg -s docker.io >/dev/null 2>&1 || { echo "  Debian's docker.io is not installed" >&2; _pok=1; }
+  if [ -e "$(p "$PSD_DAEMON")" ] && ! psd_same "$PSD_DAEMON" psd_daemon_json; then
+    echo "  $PSD_DAEMON differs from this profile's (the profile owns it): applying it replaces the file, keeping a copy as $PSD_DAEMON.nuit-replaced, and restarts Docker" >&2; _pok=1
+  elif [ ! -e "$(p "$PSD_DAEMON")" ]; then echo "  $PSD_DAEMON is missing" >&2; _pok=1; fi
+  { systemctl is-enabled --quiet docker && systemctl is-active --quiet docker; } || { echo "  docker is not enabled and running" >&2; _pok=1; }
+  f_docker_group_ok || { echo "  $NC_USER is not in the docker group" >&2; _pok=1; }
+  if [ "$_pok" = 0 ] && ! psd_docker_user_ok; then echo "  the runtime's rules for $PSD_POD_BRIDGE are not in Docker's DOCKER-USER chain: applying this restarts containerd-ocisaas (running pods keep running)" >&2; _pok=1; fi
+  return "$_pok"
+}
+
+f_ncs_platform_docker_do() {
+  psd_inputs_ok || { echo "  the platform's memory cap for its containers was not given, or is not a size of at least 256M: apply this profile from the portal, which gives it" >&2; return 3; }
+  # 1. the runtime's containerd in its own directory, and no Docker CE
+  psd_runtime_ready || return 3
+  _pf="$(psd_foreign)"; [ -z "$_pf" ] || { echo "  Docker CE's $_pf is installed here: this profile uses Debian's docker.io only, so a person has to remove Docker CE first. Nothing was changed" >&2; return 3; }
+  id "$NC_USER" >/dev/null 2>&1 || { echo "  the platform's login $NC_USER does not exist here" >&2; return 3; }
+  # 2. ip_forward, persisted and on, before Docker exists
+  _prc=0; psd_sysctl | cp_put "$(p "$PSD_SYSCTL")" 644 || _prc=$?
+  [ "$_prc" = 0 ] || [ "$_prc" = 10 ] || { echo "  could not write $PSD_SYSCTL" >&2; return 1; }
+  psd_forwarding || sysctl -q -w net.ipv4.ip_forward=1 >/dev/null || { echo "  could not turn ip_forward on" >&2; return 1; }
+  # the slice and the boot order, before Docker can start a container
+  _preload=0
+  for _pu in "$PSD_SLICE_FILE:psd_slice" "$PSD_DROPIN:psd_dropin"; do
+    _prc=0; "${_pu#*:}" | cp_put "$(p "${_pu%%:*}")" 644 || _prc=$?
+    case "$_prc" in 0) ;; 10) _preload=1 ;; *) echo "  could not write ${_pu%%:*}" >&2; return 1 ;; esac
+  done
+  if [ "$_preload" = 1 ] || ! psd_memmax_live_ok; then systemctl daemon-reload || return 1; fi
+  # 3. Debian's docker.io, which must not start before its configuration is written
+  if ! dpkg -s docker.io >/dev/null 2>&1; then
+    net_resolves || return 3
+    rcd="$(p /usr/sbin/policy-rc.d)"; made=0
+    if [ ! -e "$rcd" ]; then mkdir -p "$(dirname "$rcd")" && printf '#!/bin/sh\nexit 101\n' >"$rcd" && chmod 755 "$rcd" && made=1; fi
+    _prc=0; _pout="$( { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io; } 2>&1)" || _prc=$?
+    if [ "$made" = 1 ]; then rm -f "$rcd"; fi
+    if [ "$_prc" != 0 ]; then echo "  could not install docker.io: $(printf '%s\n' "$_pout" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-300)" >&2; return 1; fi
+    echo "  installed Debian's docker.io"
+    _pw="$(ocisaas_containerd_why)"
+    [ -z "$_pw" ] || { echo "  after docker.io was installed the runtime's containerd is not what it was: $_pw. Docker was not started" >&2; return 1; }
+  fi
+  # 4. daemon.json, this feature's alone; checked by dockerd before it is put in place, when it can (--validate, Docker 23 and later)
+  _pchanged=0
+  if ! psd_same "$PSD_DAEMON" psd_daemon_json; then
+    _pj="$(p "$PSD_DAEMON")"; mkdir -p "$(dirname "$_pj")"
+    psd_daemon_json >"$_pj.nuit-new" || { rm -f "$_pj.nuit-new"; return 1; }
+    if command -v dockerd >/dev/null 2>&1 && dockerd --help 2>/dev/null | grep -q -- '--validate' && ! _pout="$(dockerd --validate --config-file "$_pj.nuit-new" 2>&1)"; then
+      rm -f "$_pj.nuit-new"; echo "  dockerd does not accept the configuration: $(printf '%s\n' "$_pout" | tail -n 1 | cut -c1-300)" >&2; return 1
+    fi
+    if [ -e "$_pj" ]; then cp -p "$_pj" "$_pj.nuit-replaced" && echo "  $PSD_DAEMON was replaced; what it held is kept in $PSD_DAEMON.nuit-replaced"; fi
+    chmod 644 "$_pj.nuit-new" && mv "$_pj.nuit-new" "$_pj" || return 1
+    _pchanged=1
+  fi
+  # 5. Docker on, with that configuration
+  _pstarted=0
+  systemctl enable docker >/dev/null 2>&1 || { echo "  could not enable docker" >&2; return 1; }
+  if ! systemctl is-active --quiet docker; then
+    systemctl start docker || { echo "  docker did not start (journalctl -u docker)" >&2; return 1; }
+    _pstarted=1
+  elif [ "$_pchanged" = 1 ]; then
+    echo "  restarting docker for its new configuration (live-restore keeps its containers running; a changed bridge, pool or cgroup parent applies to new networks and containers)"
+    systemctl restart docker || { echo "  docker did not restart (journalctl -u docker)" >&2; return 1; }
+    _pstarted=1
+  fi
+  # the platform's login drives docker without sudo
+  f_docker_group_ok || usermod -aG docker "$NC_USER" || { echo "  could not add $NC_USER to the docker group" >&2; return 1; }
+  # 6. the runtime's DOCKER-USER rules after Docker's: containerd-ocisaas restarted once
+  if [ "$_pstarted" = 1 ] || ! psd_docker_user_ok; then
+    echo "  restarting containerd-ocisaas so its firewall rules follow Docker's: only containerd restarts, running pods keep running"
+    systemctl restart containerd-ocisaas
+    ocisaas_runtime_up || { echo "  containerd-ocisaas did not come back after the restart (journalctl -u containerd-ocisaas)" >&2; return 1; }
+  fi
+  _pw="$(ocisaas_containerd_why)"
+  [ -z "$_pw" ] || { echo "  the runtime's containerd is no longer its own: $_pw" >&2; return 1; }
+  psd_docker_user_ok || { echo "  the runtime's rules for $PSD_POD_BRIDGE are still not in Docker's DOCKER-USER chain (its firewall.sh, run when containerd-ocisaas starts)" >&2; return 1; }
+  return 0
+}
