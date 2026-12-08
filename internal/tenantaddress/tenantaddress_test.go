@@ -657,7 +657,7 @@ func TestWithoutOneVLANInterfaceAndItsFileNothingIsDone(t *testing.T) {
 			m.ifaces = append(m.ifaces, iface{Index: 9, Name: "eth1.5", MAC: otherMAC, LinkInfo: vlan(5)})
 			return m
 		}, agentFile, "2 interfaces for VLAN 5 (enp0s31f6.5, eth1.5)"},
-		"no VLAN file":      {func() *fakeMachine { return newMachine() }, "", "no tenant VLAN set up by the platform"},
+		"no VLAN file":      {func() *fakeMachine { return newMachine() }, "", "no file for VLAN 5 set up by the platform (no /etc/network/interfaces.d/nuit-cloud-vlan5 configuring enp0s31f6.5)"},
 		"another interface": {func() *fakeMachine { return newMachine() }, strings.ReplaceAll(agentFile, "iface enp0s31f6.5 inet static", "iface eth0.5 inet static"), "no tenant VLAN set up by the platform"},
 		"no address line":   {func() *fakeMachine { return newMachine() }, strings.ReplaceAll(agentFile, "    address 10.20.0.2/24\n", ""), "no tenant VLAN set up by the platform"},
 		"VLAN 15 is not 5": {func() *fakeMachine {

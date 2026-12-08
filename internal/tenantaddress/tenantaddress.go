@@ -16,8 +16,9 @@
 //
 //   - release removes the address from the VLAN interface and its line from the file. It never releases the node's own address. A primary
 //     address with secondaries in its network is removed only with promote_secondaries on (turned on when it is off), so the others stay.
-//   - take refuses an address that is on another interface of this machine, or that another machine on the VLAN still answers for (three
-//     RFC 5227 ARP probes, about a second apart); then adds it live and to the file, and announces it with three gratuitous ARPs so the
+//   - take refuses an address that is on another interface of this machine, that is outside the VLAN's network (the network of the
+//     stanza's own address with the VLAN's prefix), or that another machine on the VLAN still answers for (three RFC 5227 ARP probes,
+//     about a second apart); then adds it live and to the file, and announces it with three gratuitous ARPs so the
 //     router's ARP cache follows the address to this machine. Taking an address already here is not an error: the file line is made sure
 //     of and the address announced again. The prefix is the VLAN's: the stanza's, or the one the node's own address already has while
 //     the VLAN's network changes (nuit-cloud/nuit-cloud#197, /24 to /16); an address here with another prefix gets the task's before
@@ -446,7 +447,8 @@ func (m Mover) read(ctx context.Context, p Params) (machine, error) {
 	noVLAN := fmt.Errorf("this machine has no tenant VLAN set up by the platform (no %s configuring %s)", File("", p.VLANID), vif.Name)
 	fi, err := os.Lstat(mc.file)
 	if errors.Is(err, os.ErrNotExist) {
-		return machine{}, noVLAN
+		// named by its id: the file may be the tenant VLAN's or the platform services network's (VLAN 32, nuit-cloud/nuit-cloud#251)
+		return machine{}, fmt.Errorf("this machine has no file for VLAN %d set up by the platform (no %s configuring %s)", p.VLANID, File("", p.VLANID), vif.Name)
 	}
 	if err != nil {
 		return machine{}, fmt.Errorf("could not read the VLAN configuration: %w", err)
@@ -702,6 +704,12 @@ func (m Mover) Take(ctx context.Context, p Params) (TakeResult, error) {
 		if _, ok := i.has(a); ok {
 			return TakeResult{}, fmt.Errorf("%s is on %s on this machine, not on the VLAN interface %s", a, i.Name, mc.vif.Name)
 		}
+	}
+	// The address must be in the VLAN's network: the one of the stanza's own address with the VLAN's prefix (the stanza's, or while the
+	// network changes the one the node's own address already has, as checked above). Another VLAN's address (a tenant address sent with
+	// vlanId 32, a platform service's address with the tenant VLAN's id) is refused before anything is sent or changed.
+	if network := netip.PrefixFrom(mc.node, p.Prefix).Masked(); !network.Contains(a) {
+		return TakeResult{}, fmt.Errorf("%s/%d is in %s, not in VLAN %d's network %s (this machine's own address on it is %s)", a, p.Prefix, netip.PrefixFrom(a, p.Prefix).Masked(), p.VLANID, network, mc.node)
 	}
 	mac, err := net.ParseMAC(mc.vif.MAC)
 	if err != nil || len(mac) != 6 {

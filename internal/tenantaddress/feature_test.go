@@ -460,3 +460,88 @@ func TestOnAFifteenCharacterParentTakeAndReleaseWorkOnVlan32(t *testing.T) {
 		t.Errorf("after the release the file is\n%s", read(t, pf))
 	}
 }
+
+// A take whose address is outside the VLAN's network (the network of the stanza's own address with the VLAN's prefix) is refused with
+// nothing sent or changed, naming both networks: a tenant address sent with vlanId 32, a platform service's address sent with the tenant
+// VLAN's id. A take inside the network works on both VLANs exactly as before, and a release of an address that is not there is still
+// nothing to do.
+func TestTakeRefusesAnAddressOutsideTheVLANsNetwork(t *testing.T) {
+	content := renderPlatformByFeature(t, "enp0s31f6", "")
+	tenant16 := func(addr string) Params {
+		return Params{Action: "take", Address: netip.MustParseAddr(addr), Prefix: 16, VLANID: 5}
+	}
+
+	for _, c := range []struct {
+		name string
+		p    Params
+		want string
+	}{
+		{"a tenant address on VLAN 32", psnParams("take", "10.20.0.40"), "10.20.0.40/24 is in 10.20.0.0/24, not in VLAN 32's network 10.32.0.0/24 (this machine's own address on it is 10.32.0.12)"},
+		{"a platform address on VLAN 5", tenant16("10.32.0.25"), "10.32.0.25/16 is in 10.32.0.0/16, not in VLAN 5's network 10.20.0.0/16 (this machine's own address on it is 10.20.255.2)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, tf, pf := platformScratch(t, agentFile16, content)
+			m := newPlatformMachine()
+			m.ifaces[3].Addrs = newMachine16("10.20.0.3").ifaces[3].Addrs
+			a := &fakeARP{}
+			_, err := mover(root, m, a).Take(context.Background(), c.p)
+			if err == nil || err.Error() != c.want {
+				t.Fatalf("got %v\nwant %s", err, c.want)
+			}
+			if read(t, pf) != content || read(t, tf) != agentFile16 || len(m.changes()) != 0 || a.probes != 0 || len(a.announced) != 0 {
+				t.Errorf("something was changed or sent: %v, %d probes, %d announcements", m.changes(), a.probes, len(a.announced))
+			}
+			// a release of the same address finds nothing to do, as before
+			res, err := mover(root, m, a).Release(context.Background(), Params{Action: "release", Address: c.p.Address, Prefix: c.p.Prefix, VLANID: c.p.VLANID})
+			if err != nil || res != (ReleaseResult{Action: "release", Address: c.p.Address.String()}) || len(m.changes()) != 0 {
+				t.Errorf("release: %+v %v %v", res, err, m.changes())
+			}
+		})
+	}
+
+	t.Run("inside the network on both VLANs", func(t *testing.T) {
+		root, tf, pf := platformScratch(t, agentFile16, content)
+		m := newPlatformMachine()
+		m.ifaces[3].Addrs = newMachine16("10.20.0.3").ifaces[3].Addrs
+		a := &fakeARP{}
+		res, err := mover(root, m, a).Take(context.Background(), psnParams("take", "10.32.0.25"))
+		if err != nil || res != (TakeResult{Action: "take", Address: "10.32.0.25", FileChanged: true, Announcements: 3}) {
+			t.Fatalf("VLAN 32: %+v %v", res, err)
+		}
+		if want := strings.Replace(content, "    address 10.32.0.12/24\n", "    address 10.32.0.12/24\n"+psnLine25, 1); read(t, pf) != want {
+			t.Errorf("VLAN 32 file\n%s", read(t, pf))
+		}
+		res, err = mover(root, m, a).Take(context.Background(), tenant16("10.20.0.40"))
+		if err != nil || res != (TakeResult{Action: "take", Address: "10.20.0.40", FileChanged: true, Announcements: 3}) {
+			t.Fatalf("VLAN 5: %+v %v", res, err)
+		}
+		line4 := "    post-up ip addr add 10.20.0.4/16 dev enp0s31f6.5 2>/dev/null || true\n"
+		if want := strings.Replace(agentFile16, line4, line4+"    post-up ip addr add 10.20.0.40/16 dev enp0s31f6.5 2>/dev/null || true\n", 1); read(t, tf) != want {
+			t.Errorf("VLAN 5 file\n%s", read(t, tf))
+		}
+		if got := strings.Join(m.changes(), "|"); got != "addr add 10.32.0.25/24 dev enp0s31f6.32|addr add 10.20.0.40/16 dev enp0s31f6.5" {
+			t.Errorf("ran %s", got)
+		}
+		if a.probes != 2*Probes || len(a.announced) != 2*Announcements {
+			t.Errorf("%d probes, %d announcements", a.probes, len(a.announced))
+		}
+	})
+}
+
+// With no file for the VLAN the task names, the message names the VLAN by its id, not as the tenant VLAN.
+func TestWithoutTheVLAN32FileTheMessageNamesVLAN32(t *testing.T) {
+	root, _ := scratch(t, agentFile)
+	for _, p := range []Params{psnParams("take", "10.32.0.25"), psnParams("release", "10.32.0.25")} {
+		m := newPlatformMachine()
+		var err error
+		if p.Action == "take" {
+			_, err = mover(root, m, &fakeARP{}).Take(context.Background(), p)
+		} else {
+			_, err = mover(root, m, &fakeARP{}).Release(context.Background(), p)
+		}
+		want := "this machine has no file for VLAN 32 set up by the platform (no /etc/network/interfaces.d/nuit-cloud-vlan32 configuring enp0s31f6.32)"
+		if err == nil || err.Error() != want || len(m.changes()) != 0 {
+			t.Errorf("%s: %v", p.Action, err)
+		}
+	}
+}
