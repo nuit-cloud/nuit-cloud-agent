@@ -143,6 +143,22 @@ func TestAnUnknownTaskFailsAndNothingRuns(t *testing.T) {
 	}
 }
 
+// Reboot and shutdown are nuit-cloud-servers' signed task definitions (ADR 0007), run by the definition runner, never compiled-in tasks.
+func TestRebootAndShutdownAreRefusedAsUnknownTasks(t *testing.T) {
+	rn := newRunner()
+	for _, name := range []string{"reboot", "shutdown"} {
+		for _, n := range rn.Names() {
+			if n == name {
+				t.Errorf("%s is in the compiled catalog: %v", name, rn.Names())
+			}
+		}
+		r := rn.Run(context.Background(), &taskverify.Task{Name: name, TimeoutSeconds: 30})
+		if r.Status != "failed" || r.Output != "unknown task "+name {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
 func TestATaskThatPanicsIsAFailedTaskNotACrashedAgent(t *testing.T) {
 	rn := newRunner()
 	rn.Survey = func(context.Context) survey.Report { panic("boom") }
