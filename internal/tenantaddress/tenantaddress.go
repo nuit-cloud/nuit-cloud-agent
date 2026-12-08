@@ -23,6 +23,10 @@
 //     the VLAN's network changes (nuit-cloud/nuit-cloud#197, /24 to /16); an address here with another prefix gets the task's before
 //     the old entry goes, and its file line the new prefix.
 //
+// The same task moves a platform service's address on the platform services network (VLAN 32, nuit-cloud/nuit-cloud#251): the
+// ncs_platform_vlan feature writes its file, nuit-cloud-vlan<vlanId>, in the same shape (its first line names that feature), keeps this
+// task's lines, and never counts them as drift.
+//
 // The platform makes sure the service using the address is stopped before a release; the agent refuses what would be unsafe on its own
 // machine and on the wire.
 package tenantaddress

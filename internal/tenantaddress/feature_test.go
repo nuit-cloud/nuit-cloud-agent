@@ -2,6 +2,7 @@ package tenantaddress
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -20,6 +21,22 @@ func renderByFeature(t *testing.T, tenants, existing string) string {
 // renderByFeatureOn is renderByFeature with the VLAN on another parent interface, and env overriding the slice.
 func renderByFeatureOn(t *testing.T, parent, tenants, existing string, env ...string) string {
 	t.Helper()
+	return renderWith(t, `. "$1"; vlan_render "$3" "$2"`, parent, existing, append([]string{"NCS_VLAN_ID=5", "NCS_VLAN_PREFIX=24", "NCS_VLAN_ADDRESS=10.20.0.2",
+		"NCS_VLAN_GATEWAY=10.20.0.1", "NCS_VLAN_TENANT_ADDRESSES=" + tenants}, env...))
+}
+
+// renderPlatformByFeature is the VLAN file the real ncs_platform_vlan feature (nuit-cloud/nuit-cloud#251) writes for the platform services
+// network as ncs-tower-tghf has it, 10.32.0.12/24 on VLAN 32 by 10.32.0.1, with the VLAN on parent, keeping the `ip addr add` lines of
+// existing (when not empty), as its apply does.
+func renderPlatformByFeature(t *testing.T, parent, existing string) string {
+	t.Helper()
+	return renderWith(t, `. "$1"; vlan_ctx platform; vlan_render "$3" "$2"`, parent, existing,
+		[]string{"NCS_PSN_ID=32", "NCS_PSN_PREFIX=24", "NCS_PSN_ADDRESS=10.32.0.12", "NCS_PSN_GATEWAY=10.32.0.1"})
+}
+
+// renderWith runs script with features.sh, a file holding existing (or "" when it is empty) and parent as $1, $2 and $3, and env added.
+func renderWith(t *testing.T, script, parent, existing string, env []string) string {
+	t.Helper()
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("no sh to run the feature with")
@@ -35,10 +52,8 @@ func renderByFeatureOn(t *testing.T, parent, tenants, existing string, env ...st
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command(sh, "-eu", "-c", `. "$1"; vlan_render "$3" "$2"`, "render", features, prev, parent)
-	cmd.Env = append(os.Environ(), "NC_USER=nuit", "NCS_VLAN_ID=5", "NCS_VLAN_PREFIX=24", "NCS_VLAN_ADDRESS=10.20.0.2", "NCS_VLAN_GATEWAY=10.20.0.1",
-		"NCS_VLAN_TENANT_ADDRESSES="+tenants)
-	cmd.Env = append(cmd.Env, env...)
+	cmd := exec.Command(sh, "-eu", "-c", script, "render", features, prev, parent)
+	cmd.Env = append(append(os.Environ(), "NC_USER=nuit"), env...)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("the feature did not render: %v", err)
@@ -185,5 +200,263 @@ func TestTheFeatureMovesTheFileTo16AndTakeThenUses16(t *testing.T) {
 	}
 	if read(t, file) != before || len(m.changes()) != 0 {
 		t.Error("a refused take changed something")
+	}
+}
+
+// The platform services network (nuit-cloud/nuit-cloud#251) is a second VLAN beside the tenant VLAN, set up by the ncs_platform_vlan
+// feature in a file of the same shape. Its service addresses (10.32.0.20 to .254) are leases container-management hands to platform
+// services on the platform's Docker, and nuit-cloud-servers puts each on the machine with this same task, {vlanId: 32, prefix: 24}.
+
+// newPlatformMachine is newMachine (the tenant VLAN enp0s31f6.5 with 10.20.0.2 and 10.20.0.3) with the platform services network beside
+// it as ncs-tower-tghf has it: enp0s31f6.32, VLAN 32 on the same parent (so the same MAC), with its own 10.32.0.12/24 and the given
+// addresses taken on it, and docker0, the bridge of the platform's Docker.
+func newPlatformMachine(taken ...string) *fakeMachine {
+	m := newMachine("10.20.0.3")
+	psn := iface{Index: 5, Name: "enp0s31f6.32", MAC: vifMAC, Addrs: []ifaceAddr{{Family: "inet", Local: "10.32.0.12", PrefixLen: 24}}, LinkInfo: vlan(32)}
+	for _, a := range taken {
+		psn.Addrs = append(psn.Addrs, ifaceAddr{Family: "inet", Local: a, PrefixLen: 24, Secondary: true})
+	}
+	m.ifaces = append(m.ifaces, psn, iface{Index: 6, Name: "docker0", MAC: "aa:bb:cc:dd:ee:03", Addrs: []ifaceAddr{{Family: "inet", Local: "172.30.0.1", PrefixLen: 24}}})
+	return m
+}
+
+// platformScratch is scratch with the tenant VLAN's file holding tenant and the platform services network's (nuit-cloud-vlan32) platform.
+func platformScratch(t *testing.T, tenant, platform string) (root, tenantFile, platformFile string) {
+	t.Helper()
+	root, tenantFile = scratch(t, tenant)
+	platformFile = File(root, 32)
+	if err := os.WriteFile(platformFile, []byte(platform), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	return root, tenantFile, platformFile
+}
+
+// psnParams is a tenant-address task for the platform services network, as nuit-cloud-servers sends it for a service address.
+func psnParams(action, addr string) Params {
+	return Params{Action: action, Address: netip.MustParseAddr(addr), Prefix: 24, VLANID: 32}
+}
+
+const psnLine25 = "    post-up ip addr add 10.32.0.25/24 dev enp0s31f6.32 2>/dev/null || true\n"
+
+// Take and release with vlanId 32 work on the file ncs_platform_vlan writes: the line goes in after the address line and out again, its
+// first line and every line of the feature's are kept byte for byte, the probes and announcements go out on the VLAN 32 interface, and
+// the tenant VLAN's file and addresses are not touched. The feature applied again keeps the line, and the machine's own platform address
+// is never released.
+func TestTakeAndReleaseWorkOnThePlatformServicesNetworksFile(t *testing.T) {
+	content := renderPlatformByFeature(t, "enp0s31f6", "")
+	if !strings.HasPrefix(content, "# Managed by the nuit-cloud agent (ncs_platform_vlan)") || len(tenantLines(content)) != 0 {
+		t.Fatalf("the feature rendered\n%s", content)
+	}
+	root, tf, pf := platformScratch(t, agentFile, content)
+	m := newPlatformMachine()
+	a := &fakeARP{}
+	res, err := mover(root, m, a).Take(context.Background(), psnParams("take", "10.32.0.25"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res != (TakeResult{Action: "take", Address: "10.32.0.25", FileChanged: true, Announcements: 3}) {
+		t.Errorf("%+v", res)
+	}
+	if want := strings.Replace(content, "    address 10.32.0.12/24\n", "    address 10.32.0.12/24\n"+psnLine25, 1); read(t, pf) != want {
+		t.Fatalf("after the take the file is\n%s\nwant\n%s", read(t, pf), want)
+	}
+	if got := m.changes(); len(got) != 1 || got[0] != "addr add 10.32.0.25/24 dev enp0s31f6.32" {
+		t.Errorf("ran %v", got)
+	}
+	if a.probes != Probes || len(a.announced) != Announcements {
+		t.Errorf("%d probes, %d announcements", a.probes, len(a.announced))
+	}
+	for _, x := range a.announced {
+		if x != netip.MustParseAddr("10.32.0.25") {
+			t.Errorf("announced %s", x)
+		}
+	}
+	for _, l := range a.links {
+		if l.Name != "enp0s31f6.32" || l.Index != 5 || l.MAC.String() != vifMAC {
+			t.Errorf("ARP on %+v, not on the VLAN 32 interface", l)
+		}
+	}
+	if read(t, tf) != agentFile || !m.on("enp0s31f6.32", "10.32.0.25") || m.on("enp0s31f6.5", "10.32.0.25") || !m.on("enp0s31f6.5", "10.20.0.3") {
+		t.Error("the take touched the tenant VLAN")
+	}
+
+	// ncs_platform_vlan applied again (its live path and a fresh ifup both render the file from the one there): the task's line is
+	// kept, every other line is the feature's as before, and rendering that again changes nothing
+	again := renderPlatformByFeature(t, "enp0s31f6", read(t, pf))
+	if got := tenantLines(again); len(got) != 1 || got[0] != strings.TrimSuffix(psnLine25, "\n") {
+		t.Fatalf("the feature kept the lines %v", got)
+	}
+	if strings.Replace(again, psnLine25, "", 1) != content {
+		t.Fatalf("the feature rendered its own lines differently with the task's line in the file:\n%s", again)
+	}
+	if renderPlatformByFeature(t, "enp0s31f6", again) != again {
+		t.Error("the feature's rendering of its own file is not stable")
+	}
+	if err := os.WriteFile(pf, []byte(again), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// the machine's own address on the platform services network is never released, nor taken as a service address
+	m.calls = nil
+	if _, err := mover(root, m, &fakeARP{}).Release(context.Background(), psnParams("release", "10.32.0.12")); err == nil || !strings.Contains(err.Error(), "this machine's own address") {
+		t.Errorf("release of the own address: %v", err)
+	}
+	if _, err := mover(root, m, &fakeARP{}).Take(context.Background(), psnParams("take", "10.32.0.12")); err == nil || !strings.Contains(err.Error(), "this machine's own address") {
+		t.Errorf("take of the own address: %v", err)
+	}
+	if read(t, pf) != again || len(m.changes()) != 0 || !m.on("enp0s31f6.32", "10.32.0.12") {
+		t.Fatal("something was changed")
+	}
+
+	// the release takes the address off VLAN 32 and its line out: the file is the feature's again, byte for byte
+	rel, err := mover(root, m, &fakeARP{}).Release(context.Background(), psnParams("release", "10.32.0.25"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel != (ReleaseResult{Action: "release", Address: "10.32.0.25", WasPresent: true, FileChanged: true}) {
+		t.Errorf("%+v", rel)
+	}
+	if read(t, pf) != content {
+		t.Errorf("after the release the file is\n%s\nwant\n%s", read(t, pf), content)
+	}
+	if got := m.changes(); len(got) != 1 || got[0] != "addr del 10.32.0.25/24 dev enp0s31f6.32" || !m.on("enp0s31f6.32", "10.32.0.12") {
+		t.Errorf("ran %v", got)
+	}
+	if fi, _ := os.Stat(pf); fi.Mode().Perm() != 0o640 {
+		t.Errorf("mode %v", fi.Mode().Perm())
+	}
+	if read(t, tf) != agentFile || !m.on("enp0s31f6.5", "10.20.0.3") {
+		t.Error("the release touched the tenant VLAN")
+	}
+}
+
+// What a take refuses on the tenant VLAN it refuses on the platform services network: an address another machine on VLAN 32 answers for
+// or is probing for (the probes go out on VLAN 32), a prefix other than the stanza's /24, and an address on another interface of this
+// machine (the tenant VLAN's, or Docker's bridge).
+func TestOnThePlatformServicesNetworkTakeRefusesWhatItRefusesOnTheTenantVLAN(t *testing.T) {
+	content := renderPlatformByFeature(t, "enp0s31f6", "")
+	other := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x99}
+	cases := map[string]struct {
+		claim  Claim
+		prefix int
+		on     int // the index in newPlatformMachine's interfaces that already holds 10.32.0.25, or 0
+		want   string
+		probed bool
+	}{
+		"another machine answers":   {claim: Claim{MAC: other}, want: "still answered on the VLAN by " + otherMAC, probed: true},
+		"another machine probes":    {claim: Claim{MAC: other, Probing: true}, want: "being taken on the VLAN by " + otherMAC, probed: true},
+		"another prefix":            {prefix: 16, want: "the prefix /16 is not the VLAN's on this machine (/24)"},
+		"on the tenant VLAN":        {on: 3, want: "10.32.0.25 is on enp0s31f6.5 on this machine, not on the VLAN interface enp0s31f6.32"},
+		"on the platform's bridge":  {on: 5, want: "10.32.0.25 is on docker0 on this machine"},
+		"on the physical interface": {on: 1, want: "10.32.0.25 is on enp0s31f6 on this machine"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			root, tf, pf := platformScratch(t, agentFile, content)
+			m := newPlatformMachine()
+			if c.on != 0 {
+				m.ifaces[c.on].Addrs = append(m.ifaces[c.on].Addrs, ifaceAddr{Family: "inet", Local: "10.32.0.25", PrefixLen: 32})
+			}
+			p := psnParams("take", "10.32.0.25")
+			if c.prefix != 0 {
+				p.Prefix = c.prefix
+			}
+			a := &fakeARP{claim: c.claim}
+			_, err := mover(root, m, a).Take(context.Background(), p)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("%v", err)
+			}
+			if read(t, pf) != content || read(t, tf) != agentFile || len(m.changes()) != 0 || len(a.announced) != 0 || (a.probes > 0) != c.probed {
+				t.Errorf("something was changed or sent: %v, %d probes, %d announcements", m.changes(), a.probes, len(a.announced))
+			}
+			for _, l := range a.links {
+				if l.Name != "enp0s31f6.32" {
+					t.Errorf("probed on %s", l.Name)
+				}
+			}
+		})
+	}
+}
+
+// A task for one VLAN never moves an address of the other: the platform services network's own address is not taken onto, nor released
+// from, the tenant VLAN, and a tenant address not onto or from VLAN 32. Each VLAN's file stays as it was.
+func TestATaskForOneVLANLeavesTheOthersAddressesAlone(t *testing.T) {
+	content := renderPlatformByFeature(t, "enp0s31f6", "")
+	for _, c := range []struct {
+		p    Params
+		want string // "" for a release that finds nothing to do on its VLAN
+	}{
+		{params("take", "10.32.0.12"), "10.32.0.12 is on enp0s31f6.32 on this machine, not on the VLAN interface enp0s31f6.5"},
+		{params("release", "10.32.0.12"), ""},
+		{psnParams("take", "10.20.0.3"), "10.20.0.3 is on enp0s31f6.5 on this machine, not on the VLAN interface enp0s31f6.32"},
+		{psnParams("release", "10.20.0.3"), ""},
+		{psnParams("release", "10.20.0.2"), ""},
+	} {
+		root, tf, pf := platformScratch(t, agentFile, content)
+		m := newPlatformMachine()
+		a := &fakeARP{}
+		var err error
+		var res ReleaseResult
+		if c.p.Action == "take" {
+			_, err = mover(root, m, a).Take(context.Background(), c.p)
+		} else {
+			res, err = mover(root, m, a).Release(context.Background(), c.p)
+		}
+		switch {
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s %s on VLAN %d: %v", c.p.Action, c.p.Address, c.p.VLANID, err)
+		case c.want == "" && (err != nil || res.WasPresent || res.FileChanged):
+			t.Errorf("%s %s on VLAN %d: %+v %v", c.p.Action, c.p.Address, c.p.VLANID, res, err)
+		}
+		if read(t, pf) != content || read(t, tf) != agentFile || len(m.changes()) != 0 || a.probes != 0 || len(a.announced) != 0 ||
+			!m.on("enp0s31f6.32", "10.32.0.12") || !m.on("enp0s31f6.5", "10.20.0.3") || !m.on("enp0s31f6.5", "10.20.0.2") {
+			t.Errorf("%s %s on VLAN %d changed something: %v", c.p.Action, c.p.Address, c.p.VLANID, m.changes())
+		}
+	}
+}
+
+// On a parent whose name leaves no room for <parent>.32 (15 characters, nuit-cloud/nuit-cloud#197) the feature writes vlan32 beside vlan5,
+// and take and release with vlanId 32 work on that interface and its file.
+func TestOnAFifteenCharacterParentTakeAndReleaseWorkOnVlan32(t *testing.T) {
+	const parent = "enxb827ebdbcb96"
+	content := renderPlatformByFeature(t, parent, "")
+	for _, want := range []string{"auto vlan32\n", "iface vlan32 inet static\n", "    vlan-raw-device " + parent + "\n", "ip link add link " + parent + " name vlan32 type vlan id 32",
+		"net.ipv4.conf.vlan32.rp_filter=2", "-i vlan32 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x20"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("the feature rendered no %q:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, parent+".32") {
+		t.Fatalf("the feature rendered an interface name longer than 15 characters:\n%s", content)
+	}
+	tenant := renderByFeatureOn(t, parent, "10.20.0.3", "")
+	root, tf, pf := platformScratch(t, tenant, content)
+	m := newPlatformMachine()
+	m.ifaces[1].Name, m.ifaces[3].Name, m.ifaces[4].Name = parent, "vlan5", "vlan32"
+	a := &fakeARP{}
+	if _, err := mover(root, m, a).Take(context.Background(), psnParams("take", "10.32.0.25")); err != nil {
+		t.Fatal(err)
+	}
+	line := TenantLine(netip.MustParseAddr("10.32.0.25"), 24, "vlan32") + "\n"
+	if got := m.changes(); len(got) != 1 || got[0] != "addr add 10.32.0.25/24 dev vlan32" || read(t, pf) != strings.Replace(content, "    address 10.32.0.12/24\n", "    address 10.32.0.12/24\n"+line, 1) {
+		t.Fatalf("ran %v; the file is\n%s", got, read(t, pf))
+	}
+	for _, l := range a.links {
+		if l.Name != "vlan32" || l.Index != 5 {
+			t.Errorf("ARP on %+v", l)
+		}
+	}
+	again := renderPlatformByFeature(t, parent, read(t, pf))
+	if strings.Replace(again, line, "", 1) != content || len(tenantLines(again)) != 1 {
+		t.Fatalf("the feature applied again rendered\n%s", again)
+	}
+	if err := os.WriteFile(pf, []byte(again), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mover(root, m, &fakeARP{}).Release(context.Background(), psnParams("release", "10.32.0.25")); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, pf) != content || m.on("vlan32", "10.32.0.25") || !m.on("vlan32", "10.32.0.12") || read(t, tf) != tenant {
+		t.Errorf("after the release the file is\n%s", read(t, pf))
 	}
 }

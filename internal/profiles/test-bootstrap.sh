@@ -515,15 +515,17 @@ pod_persist() {
 pod_live() {
   printf '1040:\tfrom all to 10.89.0.0/16 iif ocisaas0 [detached] lookup main\n1041:\tfrom all to 10.20.0.0/24 iif ocisaas0 [detached] lookup main\n1045:\tfrom all iif ocisaas0 [detached] lookup 105\n' >>"$STATE/ip-rules"
 }
-# route_of <interface a connection arrived on | pod> [destination]: the routing table a packet coming from a pod on ocisaas0 is routed
-# by: a reply to a connection that arrived on that interface (after DNAT to the pod), or, for "pod", traffic the pod started. With no
-# destination it goes to an address outside every connected network; a destination given is one inside a connected network (the
-# management VLAN's, the tenant VLAN's, the pods' own). A small model of the kernel over the stubs' state: the connection's CONNMARK
-# (set-mark rules, on its first packet), the packet mark (restore-mark rules, on the packet from ocisaas0), then the policy rules by
-# priority (local and default never hold such an address; a "to" rule matches only a destination inside its network; the main table
-# with suppress_prefixlength 0 is passed over for an address outside every connected network, and used for one inside).
+# route_of <interface a connection arrived on | pod> [destination] [bridge]: the routing table a packet coming from a pod on ocisaas0
+# (or from a container on the bridge given, such as docker0) is routed by: a reply to a connection that arrived on that interface (after
+# DNAT to the pod or container), or, for "pod", traffic the pod started. With no destination it goes to an address outside every
+# connected network; a destination given is one inside a connected network (the management VLAN's, the tenant VLAN's, the pods' own).
+# A small model of the kernel over the stubs' state: the connection's CONNMARK (set-mark rules, on its first packet), the packet mark
+# (restore-mark rules, on the packet from the bridge), then the policy rules by priority (local and default never hold such an address;
+# a "to" rule matches only a destination inside its network; the main table with suppress_prefixlength 0 is passed over for an address
+# outside every connected network, and used for one inside; a "from <address>" rule never matches, since the packet still has the pod's
+# or container's own source when it is routed: the reply's source becomes the published address only after routing, in POSTROUTING).
 route_of() {
-  awk -v arr="$1" -v dst="${2:-}" -v ipt="$STATE/iptables" '
+  awk -v arr="$1" -v dst="${2:-}" -v via="${3:-ocisaas0}" -v ipt="$STATE/iptables" '
     function num(a,  o) { split(a, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
     function inside(a, net,  b) { b = 2 ^ (32 - substr(net, index(net, "/") + 1)); return int(num(a) / b) == int(num(substr(net, 1, index(net, "/") - 1)) / b) }
     FILENAME == ipt { T[++nt] = $0; next }
@@ -534,12 +536,12 @@ route_of() {
         if (T[i] ~ /--set-mark/ && arr != "pod" && ((!neg && ifc == arr) || (neg && ifc != arr))) cm = w[n] }
       for (i = 1; i <= nt; i++) { n = split(T[i], w, " "); neg = (w[1] == "!"); ifc = w[neg + 2]; m = ""
         for (j = 1; j <= n; j++) if (w[j] == "--mark") m = w[j + 1]
-        if (T[i] ~ /--restore-mark/ && cm != "" && m == cm && ((!neg && ifc == "ocisaas0") || (neg && ifc != "ocisaas0"))) fw = cm }
+        if (T[i] ~ /--restore-mark/ && cm != "" && m == cm && ((!neg && ifc == via) || (neg && ifc != via))) fw = cm }
       for (i = 1; i <= np; i++) for (j = i + 1; j <= np; j++) if (P[j] < P[i]) { t = P[i]; P[i] = P[j]; P[j] = t }
       for (i = 1; i <= np; i++) { k = split(R[P[i]], w, " "); iif = ""; fm = ""; tb = ""; sup = 0; to = ""
         fr = ""
         for (j = 1; j <= k; j++) { if (w[j] == "iif") iif = w[j + 1]; if (w[j] == "fwmark") fm = w[j + 1]; if (w[j] == "lookup") tb = w[j + 1]; if (w[j] == "suppress_prefixlength") sup = 1; if (w[j] == "to") to = w[j + 1]; if (w[j] == "from" && w[j + 1] != "all") fr = w[j + 1] }
-        if (iif != "" && iif != "ocisaas0") continue
+        if (iif != "" && iif != via) continue
         if (fr != "") continue
         if (fm != "" && fm != fw) continue
         if (to != "" && (dst == "" || !inside(dst, to))) continue
@@ -1315,6 +1317,29 @@ grep -q 'done    ncs_platform_vlan' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip 
   && grep -qx 'ip rule add fwmark 0x20 lookup 132 priority 1032' "$CALLS" && grep -qx 'ip rule add from 10.32.0.12 lookup 132 priority 1033' "$CALLS" && [ "$(grep -c '0x20' "$STATE/iptables")" = 2 ] \
   && grep -q 'eth0.32 was up already and was left up; added as it runs: 2 routing item' "$tmp/out" && psn_run --check >/dev/null 2>&1 \
   && ok "ncs_platform_vlan: on an interface that is up, its rules, marks and table are put back as it runs (no ifup), and the tenant-address task's line in its file is kept" || { cat "$tmp/out"; cat "$CALLS"; bad "psn live result"; }
+# Service addresses (nuit-cloud/nuit-cloud#251): container-management leases 10.32.0.20 to .254 to platform services on the platform's
+# Docker, and the tenant-address task puts each on the machine, as the line above (10.32.0.20). The feature keeps them as the tenant VLAN's
+# keeps tenant addresses: run again with nothing to do it changes nothing and its check is clean; run when the interface has to come up
+# again (ifup, from the file it renders) it keeps the line, and the address comes up with the machine's own one as the network's primary.
+cp "$pf" "$tmp/psn.taken"; : >"$CALLS"
+psn_run >"$tmp/out" 2>&1 && psn_run --check >/dev/null 2>&1 && [ ! -s "$CALLS" ] && cmp -s "$pf" "$tmp/psn.taken" \
+  && ok "ncs_platform_vlan: with a service address taken, a second run is a no-op and its check is clean" || { cat "$tmp/out"; cat "$CALLS"; bad "psn taken no-op"; }
+sed -i.bak '/^eth0.32 /d' "$STATE/ip-addrs"; sed -i.bak '/ dev eth0.32 /d' "$STATE/ip-routes"; : >"$CALLS"
+psn_run --check >/dev/null 2>&1 && bad "the platform services network with no address up passed the check"
+psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn ifup with a service address"; }
+grep -q 'done    ncs_platform_vlan' "$tmp/out" && grep -qx 'ifup eth0.32' "$CALLS" && cmp -s "$pf" "$tmp/psn.taken" \
+  && [ "$(grep '^eth0.32 ' "$STATE/ip-addrs")" = "$(printf '%s\n' 'eth0.32 10.32.0.12/24' 'eth0.32 10.32.0.20/24')" ] && grep -qx '10.32.0.0/24 dev eth0.32 proto kernel scope link src 10.32.0.12' "$STATE/ip-routes" \
+  && [ "$(psn_rules)" = 2 ] && psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 \
+  && ok "ncs_platform_vlan: brought up again (ifup) with a service address taken, the file is the same, the service address comes up after the machine's own, and both checks are clean" || { cat "$tmp/out"; cat "$CALLS"; diff "$tmp/psn.taken" "$pf"; cat "$STATE/ip-addrs" "$STATE/ip-routes"; bad "psn ifup with a service address result"; }
+# Replies for a service address: a platform service publishes on 10.32.0.20 by Docker's DNAT to its container on docker0. A connection
+# that arrived on VLAN 32 is marked 0x20, the mark is restored on the container's reply from docker0, and rule 1032 sends it by table 132:
+# by the gateway, or straight to a host of 10.32.0.0/24, and it leaves VLAN 32 from 10.32.0.20 once Docker's NAT is undone. Nothing per
+# address is needed for that: a "from 10.32.0.20" rule would not match the reply, which is routed with the container's own source. A
+# connection that arrived on the tenant VLAN still has its reply sent by 105, and one that arrived on the management interface by main.
+[ "$(route_of eth0.32 "" docker0)" = 132 ] && [ "$(route_of eth0.32 10.32.0.5 docker0)" = 132 ] && [ "$(route_of eth0.5 "" docker0)" = 105 ] && [ "$(route_of eth0 "" docker0)" = main ] \
+  && [ "$(sort "$STATE/ip-t132")" = "$(printf '%s\n' '10.32.0.0/24 dev eth0.32 src 10.32.0.12' 'default via 10.32.0.1 dev eth0.32' | sort)" ] \
+  && ok "ncs_platform_vlan: a container's reply for a service address taken on VLAN 32 goes back by table 132 (mark 0x20); the tenant VLAN's by 105, the management interface's by main" \
+  || bad "a container's replies by $(route_of eth0.32 "" docker0), $(route_of eth0.32 10.32.0.5 docker0) (VLAN 32), $(route_of eth0.5 "" docker0) (tenant VLAN), $(route_of eth0 "" docker0) (management)"
 # the platform cannot be reached afterwards: everything this run added goes, and the tenant VLAN is untouched
 sed -i.bak '/lookup 132/d' "$STATE/ip-rules"; sed -i.bak '/0x20/d' "$STATE/iptables"; : >"$STATE/ip-t132"; cp "$pf" "$tmp/psn.before"; cp "$STATE/ip-rules" "$tmp/rules.before"; : >"$CALLS"; touch "$STATE/curl-fail"
 psn_run >"$tmp/out" 2>&1 && bad "an unproved platform services network change was kept"
