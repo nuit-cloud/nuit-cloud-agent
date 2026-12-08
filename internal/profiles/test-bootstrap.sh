@@ -469,6 +469,7 @@ if [ -e "$STATE/model" ]; then
     "route replace") case "$*" in
         "route replace default "*" table "*) echo "ip $*" >>"$CALLS"; shift 2; exec netmodel route-replace "$@" ;;
         "route replace default "*) ;;
+        "route replace throw "*" table "*) echo "ip $*" >>"$CALLS"; shift 2; exec netmodel route-replace "$@" ;;
         "route replace "*" dev "*) echo "ip $*" >>"$CALLS"; shift 2; exec netmodel route-replace "$@" ;;
       esac ;;
   esac
@@ -518,22 +519,32 @@ pod_live() {
 # route_of <interface a connection arrived on | pod> [destination] [bridge]: the routing table a packet coming from a pod on ocisaas0
 # (or from a container on the bridge given, such as docker0) is routed by: a reply to a connection that arrived on that interface (after
 # DNAT to the pod or container), or, for "pod", traffic the pod started. With no destination it goes to an address outside every
-# connected network; a destination given is one inside a connected network (the management VLAN's, the tenant VLAN's, the pods' own).
+# connected network; a destination given is one inside a connected network (the management VLAN's, the tenant VLAN's, the pods' own,
+# Docker's).
+# route_of local [destination] <source>: a packet the machine sends itself from that source address (its routing after Docker's OUTPUT
+# DNAT, which keeps the source: `curl 10.32.0.12:8080` on the machine; or docker-proxy's reply to a container that connected to that
+# address). It has no mark (the CONNMARK restore is in PREROUTING, which such a packet never passes) and comes in on lo.
 # A small model of the kernel over the stubs' state: the connection's CONNMARK (set-mark rules, on its first packet), the packet mark
 # (restore-mark rules, on the packet from the bridge), then the policy rules by priority (local and default never hold such an address;
 # a "to" rule matches only a destination inside its network; the main table with suppress_prefixlength 0 is passed over for an address
-# outside every connected network, and used for one inside; a "from <address>" rule never matches, since the packet still has the pod's
-# or container's own source when it is routed: the reply's source becomes the published address only after routing, in POSTROUTING).
+# outside every connected network, and used for one inside; a "from <address>" rule matches only a local packet from that address: a
+# packet from a pod or container still has its own source when it is routed, and the reply's source becomes the published address only
+# after routing, in POSTROUTING; a table of its own, $STATE/ip-t<table>, with a "throw <network>" route for the destination ends the
+# lookup there, and the next rule is tried).
 route_of() {
-  awk -v arr="$1" -v dst="${2:-}" -v via="${3:-ocisaas0}" -v ipt="$STATE/iptables" '
+  awk -v arr="$1" -v dst="${2:-}" -v via="${3:-ocisaas0}" -v ipt="$STATE/iptables" -v st="$STATE" '
     function num(a,  o) { split(a, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
     function inside(a, net,  b) { b = 2 ^ (32 - substr(net, index(net, "/") + 1)); return int(num(a) / b) == int(num(substr(net, 1, index(net, "/") - 1)) / b) }
     FILENAME == ipt { T[++nt] = $0; next }
     { l = $0; sub(/ \[detached\]/, "", l); pr = substr(l, 1, index(l, ":") - 1) + 0; R[pr] = substr(l, index(l, ":") + 1); P[++np] = pr }
+    function thrown(tb,  f, line, x, y) { f = st "/ip-t" tb; x = 0
+      while ((getline line < f) > 0) { split(line, y, " "); if (y[1] == "throw" && dst != "" && inside(dst, y[2])) x = 1 }
+      close(f); return x }
     END {
-      cm = ""; fw = ""
+      cm = ""; fw = ""; src = ""
+      if (arr == "local") { src = via; via = "lo" }
       for (i = 1; i <= nt; i++) { n = split(T[i], w, " "); neg = (w[1] == "!"); ifc = w[neg + 2]
-        if (T[i] ~ /--set-mark/ && arr != "pod" && ((!neg && ifc == arr) || (neg && ifc != arr))) cm = w[n] }
+        if (T[i] ~ /--set-mark/ && arr != "pod" && arr != "local" && ((!neg && ifc == arr) || (neg && ifc != arr))) cm = w[n] }
       for (i = 1; i <= nt; i++) { n = split(T[i], w, " "); neg = (w[1] == "!"); ifc = w[neg + 2]; m = ""
         for (j = 1; j <= n; j++) if (w[j] == "--mark") m = w[j + 1]
         if (T[i] ~ /--restore-mark/ && cm != "" && m == cm && ((!neg && ifc == via) || (neg && ifc != via))) fw = cm }
@@ -542,10 +553,11 @@ route_of() {
         fr = ""
         for (j = 1; j <= k; j++) { if (w[j] == "iif") iif = w[j + 1]; if (w[j] == "fwmark") fm = w[j + 1]; if (w[j] == "lookup") tb = w[j + 1]; if (w[j] == "suppress_prefixlength") sup = 1; if (w[j] == "to") to = w[j + 1]; if (w[j] == "from" && w[j + 1] != "all") fr = w[j + 1] }
         if (iif != "" && iif != via) continue
-        if (fr != "") continue
+        if (fr != "" && (src == "" || fr != src)) continue
         if (fm != "" && fm != fw) continue
         if (to != "" && (dst == "" || !inside(dst, to))) continue
         if (tb == "local" || tb == "default" || (tb == "main" && sup && dst == "")) continue
+        if (tb ~ /^[0-9]+$/ && thrown(tb)) continue
         print tb; exit }
       print "main"
     }' "$STATE/iptables" "$STATE/ip-rules"
@@ -1258,6 +1270,8 @@ psn_run() { env NCS_PSN_ID="${PSN_ID-32}" NCS_PSN_ADDRESS="${PSN_ADDR-10.32.0.12
 pf="$ROOT/etc/network/interfaces.d/nuit-cloud-vlan32"
 rule_set() { sed 's/^[0-9]*:[[:space:]]*//' "$STATE/ip-rules" | sort; }
 psn_rules() { grep -c 'lookup 132' "$STATE/ip-rules" || true; }
+# table 132 as the feature makes it: by the gateway, to its own network from its address, and the throw of the platform's Docker's networks
+t132="$(printf '%s\n' '10.32.0.0/24 dev eth0.32 src 10.32.0.12' 'default via 10.32.0.1 dev eth0.32' 'throw 172.30.0.0/16' | sort)"
 # a machine with the tenant VLAN applied (eth0.5, its pod rules and table 105), and no platform services network yet
 vlan_net; vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "the tenant VLAN under the platform services network"; }
 rm -f "$pf" "$STATE/ip-t132"; : >"$CALLS"
@@ -1269,6 +1283,7 @@ grep -q 'done    ncs_platform_vlan' "$tmp/out" && grep -q '^# Managed by the nui
   && grep -qxF '    pre-up ip link show eth0.32 >/dev/null 2>&1 || ip link add link eth0 name eth0.32 type vlan id 32' "$pf" \
   && grep -qxF '    post-up sysctl -qw net.ipv4.conf.eth0/32.rp_filter=2' "$pf" \
   && grep -qxF '    post-up ip route replace default via 10.32.0.1 dev eth0.32 table 132' "$pf" && grep -qxF '    post-up ip route replace 10.32.0.0/24 dev eth0.32 src 10.32.0.12 table 132' "$pf" \
+  && grep -qxF '    post-up ip route replace throw 172.30.0.0/16 table 132' "$pf" && ! grep -q 'throw' "$f" \
   && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from all fwmark 0x20 lookup 132' || ip rule add fwmark 0x20 lookup 132 priority 1032" "$pf" \
   && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from 10\.32\.0\.12 lookup 132' || ip rule add from 10.32.0.12 lookup 132 priority 1033" "$pf" \
   && grep -qxF '    post-up iptables -t mangle -C PREROUTING -i eth0.32 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x20 2>/dev/null || iptables -t mangle -A PREROUTING -i eth0.32 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x20' "$pf" \
@@ -1277,9 +1292,9 @@ grep -q 'done    ncs_platform_vlan' "$tmp/out" && grep -q '^# Managed by the nui
   && grep -q 'systemd-run.*--unit=nuit-cloud-platform-vlan-rollback' "$CALLS" && ! grep -q 'unit=nuit-cloud-vlan-rollback' "$CALLS" && grep -q 'ifup eth0.32' "$CALLS" && grep -q 'systemctl stop nuit-cloud-platform-vlan-rollback.timer' "$CALLS" \
   && [ -f "$ROOT/var/lib/nuit-cloud-agent/address/platform-vlan/rollback.sh" ] && [ ! -e "$ROOT/var/lib/nuit-cloud-agent/address/platform-vlan/armed" ] \
   && grep -qx 'eth0.32 10.32.0.12/24' "$STATE/ip-addrs" && grep -qx 'eth0 10.10.10.170/24' "$STATE/ip-addrs" \
-  && ok "ncs_platform_vlan: its own file (nuit-cloud-vlan32), rp_filter 2, table 132 by its gateway and to its own network, mark 0x20, its own rollback unit and state, no pod rules" || { cat "$tmp/out"; cat "$pf"; cat "$CALLS"; bad "psn apply result"; }
+  && ok "ncs_platform_vlan: its own file (nuit-cloud-vlan32), rp_filter 2, table 132 by its gateway, to its own network and throwing the platform's Docker's networks (not the tenant VLAN's file), mark 0x20, its own rollback unit and state, no pod rules" || { cat "$tmp/out"; cat "$pf"; cat "$CALLS"; bad "psn apply result"; }
 grep -qxF "$(printf '1032:\tfrom all fwmark 0x20 lookup 132')" "$STATE/ip-rules" && grep -qxF "$(printf '1033:\tfrom 10.32.0.12 lookup 132')" "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
-  && [ "$(sort "$STATE/ip-t132")" = "$(printf '%s\n' '10.32.0.0/24 dev eth0.32 src 10.32.0.12' 'default via 10.32.0.1 dev eth0.32' | sort)" ] \
+  && [ "$(sort "$STATE/ip-t132")" = "$t132" ] \
   && [ "$(grep -v 'lookup 132' "$STATE/ip-rules" | sed 's/^[0-9]*:[[:space:]]*//' | sort)" = "$tenant_rules" ] && [ "$(grep -v '0x20' "$STATE/iptables")" = "$tenant_ipt" ] && [ "$(cat "$STATE/ip-t105")" = "$tenant_t105" ] \
   && ok "ncs_platform_vlan: rules 1032 (fwmark 0x20) and 1033 (from 10.32.0.12) to table 132 are in place, and the tenant VLAN's rules, marks and table 105 are as they were" || { cat "$STATE/ip-rules" "$STATE/ip-t132" "$STATE/iptables"; bad "psn rules"; }
 # from here on eth0.32 is a link the machine has (the stub ifup makes none)
@@ -1337,9 +1352,43 @@ grep -q 'done    ncs_platform_vlan' "$tmp/out" && grep -qx 'ifup eth0.32' "$CALL
 # address is needed for that: a "from 10.32.0.20" rule would not match the reply, which is routed with the container's own source. A
 # connection that arrived on the tenant VLAN still has its reply sent by 105, and one that arrived on the management interface by main.
 [ "$(route_of eth0.32 "" docker0)" = 132 ] && [ "$(route_of eth0.32 10.32.0.5 docker0)" = 132 ] && [ "$(route_of eth0.5 "" docker0)" = 105 ] && [ "$(route_of eth0 "" docker0)" = main ] \
-  && [ "$(sort "$STATE/ip-t132")" = "$(printf '%s\n' '10.32.0.0/24 dev eth0.32 src 10.32.0.12' 'default via 10.32.0.1 dev eth0.32' | sort)" ] \
+  && [ "$(sort "$STATE/ip-t132")" = "$t132" ] \
   && ok "ncs_platform_vlan: a container's reply for a service address taken on VLAN 32 goes back by table 132 (mark 0x20); the tenant VLAN's by 105, the management interface's by main" \
   || bad "a container's replies by $(route_of eth0.32 "" docker0), $(route_of eth0.32 10.32.0.5 docker0) (VLAN 32), $(route_of eth0.5 "" docker0) (tenant VLAN), $(route_of eth0 "" docker0) (management)"
+# What the machine itself sends to a container from its own platform address (nuit-cloud/nuit-cloud#251): `curl 10.32.0.12:8080` on the
+# machine, DNAT'd by Docker's OUTPUT chain to a container on Docker's bridge or one of its pools, or docker-proxy's reply to a container
+# that connected to 10.32.0.12. It keeps the source 10.32.0.12, so rule 1033 matches; table 132 throws Docker's networks (172.30.0.0/16),
+# so the main table, with Docker's connected routes, routes it, not the router. Everything else it sends from that address still goes by
+# table 132, and a reply to a connection that arrived on VLAN 32 still goes by 132.
+[ "$(route_of local 172.30.128.2 10.32.0.12)" = main ] && [ "$(route_of local 172.30.0.2 10.32.0.12)" = main ] \
+  && [ "$(route_of local "" 10.32.0.12)" = 132 ] && [ "$(route_of local 10.32.0.5 10.32.0.12)" = 132 ] && [ "$(route_of local "" 10.10.10.170)" = main ] \
+  && [ "$(route_of eth0.32 "" docker0)" = 132 ] && [ "$(route_of eth0.32 172.30.128.2 docker0)" = main ] \
+  && ok "ncs_platform_vlan: a packet the machine sends from 10.32.0.12 to a container (172.30.128.2, 172.30.0.2) goes by main (table 132 throws Docker's networks); from 10.32.0.12 anywhere else by 132; a reply to a VLAN 32 connection still by 132" \
+  || bad "local to containers by $(route_of local 172.30.128.2 10.32.0.12) and $(route_of local 172.30.0.2 10.32.0.12), local elsewhere by $(route_of local "" 10.32.0.12) and $(route_of local 10.32.0.5 10.32.0.12), the reply by $(route_of eth0.32 "" docker0)"
+# without the throw (as an agent before it left table 132), the same packet went to the router: the model shows what was broken
+grep -v '^throw ' "$STATE/ip-t132" >"$tmp/t132.nothrow"; cp "$STATE/ip-t132" "$tmp/t132.full"; cp "$tmp/t132.nothrow" "$STATE/ip-t132"
+[ "$(route_of local 172.30.128.2 10.32.0.12)" = 132 ] || bad "without the throw, a local packet to a container went by $(route_of local 172.30.128.2 10.32.0.12), not 132"
+cp "$tmp/t132.full" "$STATE/ip-t132"
+# a second apply changes nothing; the tenant VLAN's apply leaves the throw alone; the throw is a route, never a rule the pruning sees
+: >"$CALLS"; cp "$pf" "$tmp/psn.thrown"
+psn_run >"$tmp/out" 2>&1 && [ ! -s "$CALLS" ] && cmp -s "$pf" "$tmp/psn.thrown" && [ "$(sort "$STATE/ip-t132")" = "$t132" ] \
+  && vlan_run >/dev/null 2>&1 && ! grep -q 'throw\|table 132' "$CALLS" && [ "$(sort "$STATE/ip-t132")" = "$t132" ] && ! grep -q throw "$f" \
+  && [ -z "$(env NCS_PSN_ID=32 NCS_PSN_ADDRESS=10.32.0.12 NCS_PSN_PREFIX=24 NCS_PSN_GATEWAY=10.32.0.1 sh -c '. "$1"; vlan_ctx platform; psn_stale' psn "$here/features.sh")" ] && psn_run --check >/dev/null 2>&1 \
+  && ok "ncs_platform_vlan: with the throw in place a second apply changes nothing, the tenant VLAN's apply leaves it (and its own file has none), and nothing is stale" \
+  || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-t132"; bad "psn throw idempotent"; }
+# the throw missing (in place, or in the file for boot) is drift; the apply puts back only it, as it runs, and the check is clean again
+cp "$tmp/t132.nothrow" "$STATE/ip-t132"; cp "$STATE/ip-rules" "$tmp/rules.thrown"; : >"$CALLS"
+psn_run --check >"$tmp/out" 2>&1 && bad "table 132 without the throw passed the check"
+grep -q 'DRIFT   ncs_platform_vlan' "$tmp/out" && [ ! -s "$CALLS" ] || { cat "$tmp/out"; cat "$CALLS"; bad "psn missing throw check"; }
+psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn throw put back"; }
+grep -qx 'ip route replace throw 172.30.0.0/16 table 132' "$CALLS" && ! grep -q '^ifup\|^ifdown\|ip rule\|ip addr' "$CALLS" && [ "$(sort "$STATE/ip-t132")" = "$t132" ] \
+  && cmp -s "$STATE/ip-rules" "$tmp/rules.thrown" && cmp -s "$pf" "$tmp/psn.thrown" && psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 \
+  && [ "$(route_of local 172.30.128.2 10.32.0.12)" = main ] \
+  && ok "ncs_platform_vlan: a missing throw is drift, and the apply puts table 132's routes back as it runs (no ifup, no rule or address touched)" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-t132"; bad "psn throw put back result"; }
+grep -v 'throw' "$pf" >"$pf.new"; mv "$pf.new" "$pf"; : >"$CALLS"
+psn_run --check >/dev/null 2>&1 && bad "a file without the throw passed the check (it would be lost at the next boot)"
+psn_run >"$tmp/out" 2>&1 && cmp -s "$pf" "$tmp/psn.thrown" && psn_run --check >/dev/null 2>&1 && ! grep -q 'ip rule' "$CALLS" \
+  && ok "ncs_platform_vlan: a file without the throw is drift, and the apply writes it back" || { cat "$tmp/out"; cat "$CALLS"; diff "$tmp/psn.thrown" "$pf"; bad "psn throw in the file"; }
 # the platform cannot be reached afterwards: everything this run added goes, and the tenant VLAN is untouched
 sed -i.bak '/lookup 132/d' "$STATE/ip-rules"; sed -i.bak '/0x20/d' "$STATE/iptables"; : >"$STATE/ip-t132"; cp "$pf" "$tmp/psn.before"; cp "$STATE/ip-rules" "$tmp/rules.before"; : >"$CALLS"; touch "$STATE/curl-fail"
 psn_run >"$tmp/out" 2>&1 && bad "an unproved platform services network change was kept"

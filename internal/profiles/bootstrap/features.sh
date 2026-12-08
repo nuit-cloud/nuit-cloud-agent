@@ -1149,7 +1149,12 @@ VLAN_MARK="${VLAN_MARK:-0x5}"
 #     other interfaces (a reply from a container), and "fwmark 0x20 lookup 132" (1032) sends those replies back by its gateway;
 #   * a source rule "from <its address> lookup 132" (1033): what the machine itself sends from that address leaves by it too;
 #   * table 132 holds "default via <gateway>" and the network's own route from its address, so the network's other hosts are reached
-#     directly, not through the router;
+#     directly, not through the router, and "throw <PLATFORM_DOCKER_NET>" (the platform's Docker's networks): a packet to a container
+#     keeps the source 10.32.0.x when the machine sends it to its own address and Docker's OUTPUT chain DNATs it to the container
+#     (`curl 10.32.0.12:8080` on the machine), or when docker-proxy answers a container that connected to that address; rule 1033 would
+#     send it to the router, which has no route to Docker's networks. The throw ends the lookup in table 132 for those addresses, so the
+#     rules after it are tried and the main table, which has Docker's connected routes, routes it (a route, not a rule: written,
+#     checked and taken away with the table's other routes, and never one of the rules its pruning looks at);
 #   * rp_filter=2 on its interface, as on the tenant VLAN;
 #   * no pod rules: pods reach the platform services network only through the router (their traffic goes by the tenant VLAN, 1045);
 #   * its own rollback unit (nuit-cloud-platform-vlan-rollback) and state directory ($ADDR_DIR/platform-vlan);
@@ -1158,6 +1163,9 @@ VLAN_MARK="${VLAN_MARK:-0x5}"
 # The tenant-address task's `post-up ip addr add` lines in its file are kept, as in the tenant VLAN's file.
 PSN_TABLE="${PSN_TABLE:-132}"
 PSN_MARK="${PSN_MARK:-0x20}"
+# The platform's Docker's own networks, defined here once for both features that need them: ncs_platform_docker puts its default bridge
+# (PSD_BIP) and its address pools (PSD_POOL) inside it, and ncs_platform_vlan throws it in table 132 (see above).
+PLATFORM_DOCKER_NET=172.30.0.0/16
 
 # vlan_ctx tenant|platform: which VLAN the helpers below work on (V_*), from the variables the agent passes for it
 vlan_ctx() {
@@ -1429,18 +1437,20 @@ vlan_route_src() {
 vlan_reverse() { awk '{l[NR] = $0} END {for (i = NR; i > 0; i--) print l[i]}'; }
 # vlan_table_routes <interface> -> the routes the VLAN's own table holds (without "table"): its default by the gateway, and on the
 # platform services network also the network's own route from its address (it has a source rule, so the network's other hosts are
-# reached directly rather than through the router)
+# reached directly rather than through the router) and the throw of the platform's Docker's networks (so what the machine sends to a
+# container from its own address is routed by the main table, not by rule 1033 to the router)
 vlan_table_routes() {
   echo "default via ${V_GATEWAY} dev $1"
-  [ "$V_KIND" != platform ] || echo "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") dev $1 src ${V_ADDRESS}"
+  [ "$V_KIND" != platform ] || { echo "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") dev $1 src ${V_ADDRESS}"; echo "throw $PLATFORM_DOCKER_NET"; }
 }
 # vlan_table_ok <interface>: the VLAN's own table sends by its gateway on the interface (and, on the platform services network, reaches its
-# own network from its address)
+# own network from its address and throws the platform's Docker's networks)
 vlan_table_ok() {
   ip -4 route show table "$V_TABLE" 2>/dev/null | awk -v g="$V_GATEWAY" -v v="$1" '$1 == "default" && $2 == "via" && $3 == g && $4 == "dev" && $5 == v {f = 1} END {exit !f}' || return 1
   [ "$V_KIND" = platform ] || return 0
   ip -4 route show table "$V_TABLE" 2>/dev/null | awk -v n="$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")" -v v="$1" -v a="$V_ADDRESS" \
-    '$1 == n && $2 == "dev" && $3 == v {for (i = 4; i < NF; i++) if ($i == "src" && $(i + 1) == a) f = 1} END {exit !f}'
+    '$1 == n && $2 == "dev" && $3 == v {for (i = 4; i < NF; i++) if ($i == "src" && $(i + 1) == a) f = 1} END {exit !f}' || return 1
+  ip -4 route show table "$V_TABLE" 2>/dev/null | awk -v n="$PLATFORM_DOCKER_NET" '$1 == "throw" && $2 == n {f = 1} END {exit !f}'
 }
 # vlan_drop_old_routes <interface> <file of <address>/<prefix> lines>: a connected route of a network those addresses were in, with their
 # prefix, that lingers once the interface has no address left in it (the kernel normally takes it away itself)
@@ -1532,8 +1542,10 @@ vlan_ok() {
     vlan_item_has "$_ri" && vlan_item_persisted "$_ri" "$_file" || return 1
   done
   if [ "$V_KIND" = platform ]; then
-    # its own table, its marks in place, and no stale rule to its table (a source rule for an address it had before)
+    # its own table (the throw of the platform's Docker's networks in the file too, so it comes back at boot), its marks in place, and no
+    # stale rule to its table (a source rule for an address it had before)
     vlan_table_ok "$_vif" || return 1
+    grep -v '^[[:space:]]*#' "$_file" | grep -Fq -- "ip route replace throw $PLATFORM_DOCKER_NET table $V_TABLE" || return 1
     iptables -t mangle -C PREROUTING $(vlan_mark_rule new "$_vif") 2>/dev/null && iptables -t mangle -C PREROUTING $(vlan_mark_rule restore "$_vif") 2>/dev/null || return 1
     [ -z "$(psn_stale)" ] || return 1
     return 0
@@ -2834,10 +2846,10 @@ f_ncs_ingress_do() {
 #    that turns ip_forward on (`ip-forward-no-drop` is Docker 28+ only, so it is not used).
 # 3. docker.io is installed without the package starting it (policy-rc.d), so Docker first starts with this feature's configuration.
 # 4. /etc/docker/daemon.json is this feature's alone: any other content is drift, and the apply keeps a copy (daemon.json.nuit-replaced) and
-#    writes its own. The log cap as elsewhere; the default bridge and the address pools in 172.30.0.0/16, a range never routed and clear of
-#    the pods' 10.89/16, the tenant VLAN 10.20/16, the networks 10.30-10.32 and 10.10.10/24; published ports on 127.0.0.1 unless a
-#    container names its address; Docker's own iptables rules (not the nftables backend); every container under PSD_SLICE through systemd's
-#    cgroup driver; live-restore, so a restart of dockerd leaves the containers running.
+#    writes its own. The log cap as elsewhere; the default bridge and the address pools in PLATFORM_DOCKER_NET (172.30/16), a range never
+#    routed and clear of the pods' 10.89/16, the tenant VLAN 10.20/16, the networks 10.30-10.32 and 10.10.10/24; published ports on
+#    127.0.0.1 unless a container names its address; Docker's own iptables rules (not the nftables backend); every container under
+#    PSD_SLICE through systemd's cgroup driver; live-restore, so a restart of dockerd leaves the containers running.
 # 5. Docker is enabled and started (restarted when daemon.json changed while it ran).
 # 6. containerd-ocisaas is restarted once after Docker (re)starts here, so the runtime's firewall.sh, which runs after containerd starts and
 #    only when Docker's DOCKER-USER chain exists, adds its ocisaas0 rules there after Docker's. Only containerd restarts: running pods keep
@@ -2854,8 +2866,11 @@ PSD_SLICE_FILE="/etc/systemd/system/$PSD_SLICE"
 PSD_SYSCTL=/etc/sysctl.d/60-nuit-cloud-ip-forward.conf
 PSD_DAEMON=/etc/docker/daemon.json
 PSD_DROPIN=/etc/systemd/system/containerd-ocisaas.service.d/30-nuit-after-docker.conf
-PSD_BIP=172.30.0.1/24
-PSD_POOL=172.30.128.0/17
+# the default bridge and the address pools, inside PLATFORM_DOCKER_NET (a /16, defined once beside ncs_platform_vlan, which throws it in
+# table 132): its first /24 for the bridge, its upper half for the pools
+PSD_NET16="${PLATFORM_DOCKER_NET%.0.0/16}"
+PSD_BIP="$PSD_NET16.0.1/24"
+PSD_POOL="$PSD_NET16.128.0/17"
 PSD_POD_BRIDGE=ocisaas0
 PSD_MANAGED='Managed by the nuit-cloud agent (ncs_platform_docker, nuit-cloud/nuit-cloud#251)'
 
