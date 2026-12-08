@@ -28,6 +28,7 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/machinetasks"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/observe"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ocisaascerts"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/power"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runner"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
@@ -221,9 +222,11 @@ func run(args []string) error {
 			Volumes:             volume.Mover{Platform: c},
 			OCISaaSCertificates: ocisaascerts.Installer{Bundles: runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")}, WorkDir: filepath.Join(*dir, "stage")},
 			Restart:             restart,
+			Power:               &power.Request{},
 		},
 		Guard:   update.Guard{ExePath: exe, Version: version, State: st},
-		Restart: stop, // the service manager starts the agent again; the new binary is what runs
+		Restart: stop,          // the service manager starts the agent again; the new binary is what runs
+		Power:   power.Perform, // a reboot or shutdown, after its task has been reported
 		Log:     logger.Printf,
 	}
 	logger.Printf("nuit-cloud-agent %s: %s (%s) calling %s", version, st.Name, st.MachineID, st.PlatformURL)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/client"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/machinetaskrun"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/power"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/state"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/taskverify"
@@ -65,6 +66,9 @@ type Loop struct {
 	Guard Guard
 	// Restart stops the loop so the service manager can start the agent again (after an update or a rollback).
 	Restart func()
+	// Power reboots or powers off the machine (power.Perform) once a reboot or shutdown task has been reported. Nil: an armed action is only
+	// logged. Injectable so tests run nothing real.
+	Power func(ctx context.Context, a power.Action) error
 	// FallbackSink is told the fixed addresses the platform names for reaching it when its name does not work (an empty list clears
 	// them). It is not called when the platform says nothing about them.
 	FallbackSink func(list []string)
@@ -256,6 +260,13 @@ func (l *Loop) start(ctx context.Context, task *taskverify.Task) bool {
 		final := l.Runner.Run(ctx, task)
 		l.report(ctx, task.ID, final)
 		l.logf("finished %s (%s): %s", task.Name, task.ID, final.Status)
+		// A reboot or shutdown is reported first (or given up on), then carried out; it wins over a restart, which it makes needless.
+		if pr, ok := l.Runner.(interface{ TakePowerAction() power.Action }); ok {
+			if a := pr.TakePowerAction(); a != power.None {
+				l.power(ctx, task, a)
+				return
+			}
+		}
 		// A task that changed the agent itself (an update) is reported first, then the agent restarts to become the new one.
 		if rr, ok := l.Runner.(interface{ RestartRequested() bool }); ok && rr.RestartRequested() && l.Restart != nil {
 			l.logf("restarting to finish %s", task.Name)
@@ -263,6 +274,24 @@ func (l *Loop) start(ctx context.Context, task *taskverify.Task) bool {
 		}
 	}()
 	return true
+}
+
+// powerTimeout bounds systemctl reboot or poweroff (it returns once systemd has queued the job).
+const powerTimeout = 60 * time.Second
+
+// power carries out an armed reboot or poweroff. It runs even if the loop is stopping (the task was accepted and reported); a failure is only
+// logged, since there is nothing left to report to: the platform sees the same boot id and calls the reboot failed.
+func (l *Loop) power(ctx context.Context, task *taskverify.Task, a power.Action) {
+	if l.Power == nil {
+		l.logf("%s (%s) armed %s, but this agent was not set up to carry it out", task.Name, task.ID, a)
+		return
+	}
+	l.logf("carrying out %s for %s (%s): systemctl %s", a, task.Name, task.ID, a)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), powerTimeout)
+	defer cancel()
+	if err := l.Power(ctx, a); err != nil {
+		l.logf("could not %s the machine for %s (%s): %v", a, task.Name, task.ID, err)
+	}
 }
 
 // maxReportOutput is how much of a task's output is sent: the platform keeps 64 KB, so sending more is only waste.

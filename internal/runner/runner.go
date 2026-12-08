@@ -27,6 +27,7 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ingress"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/lanscan"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ocisaascerts"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/power"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/profiles"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/rootconsole"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimediag"
@@ -119,15 +120,22 @@ type Runner struct {
 	RuntimeDiag runtimediag.Diagnoser
 	// Restart is set when a task has changed the agent itself (an update), so the loop restarts it after reporting.
 	Restart *atomic.Bool
-	Now     func() time.Time
+	// Power is set by reboot and shutdown once their check has passed, so the loop reboots or powers off the machine after reporting.
+	Power *power.Request
+	// PowerCheck is reboot's and shutdown's pre-flight check (power.Checker.Check when nil); injectable so tests ask no real systemd.
+	PowerCheck func(ctx context.Context) error
+	Now        func() time.Time
 }
 
 // RestartRequested reports whether the agent must restart to finish what a task did.
 func (r Runner) RestartRequested() bool { return r.Restart != nil && r.Restart.Load() }
 
+// TakePowerAction returns the reboot or poweroff a task has armed (power.None if none) and clears it: the loop carries it out once, after reporting.
+func (r Runner) TakePowerAction() power.Action { return r.Power.Take() }
+
 // Names is the catalog: what this agent can do.
 func (r Runner) Names() []string {
-	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", grubpassword.Name, "ssh-key-remove", ocisaascerts.Name, runtimediag.DiagnoseName, runtimediag.ForceStopName}
+	return []string{"ping", "survey", "profile-check", "profile-apply", "update-agent", "runtime-smoke", "address-scan", "ssh-confirm", "firewall-confirm", "runtime-repair", "set-hostname", "connectivity-check", "service-log", "trust-key", "retire-key", "volume-export", "volume-import", "volume-remove", "tenant-address", "root-console", grubpassword.Name, "ssh-key-remove", ocisaascerts.Name, runtimediag.DiagnoseName, runtimediag.ForceStopName, power.RebootName, power.ShutdownName}
 }
 
 // Run performs one task, bounded by its timeout, and says how it went. It never panics the agent: a task that blows up is a
@@ -196,6 +204,8 @@ func (r Runner) Run(ctx context.Context, task *taskverify.Task) (report client.R
 		return r.runtimeDiagnose(ctx, task)
 	case runtimediag.ForceStopName:
 		return r.runtimeForceStop(ctx, task)
+	case power.RebootName, power.ShutdownName:
+		return r.powerAction(ctx, task)
 	}
 	return client.Report{Status: "failed", ExitCode: &one, Output: "unknown task " + task.Name}
 }
@@ -1475,4 +1485,25 @@ func (r Runner) sshConfirm(ctx context.Context) client.Report {
 		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error(), Result: res}
 	}
 	return client.Report{Status: "done", ExitCode: &zero, Output: res.Note, Result: res}
+}
+
+// powerAction is reboot and shutdown: no parameters, a check that the machine can act, then the action armed for the loop, which carries it out
+// after this report has been sent. Nothing is done here that the machine would notice.
+func (r Runner) powerAction(ctx context.Context, task *taskverify.Task) client.Report {
+	one, zero := 1, 0
+	if err := power.ParseParams(task.Name, task.Params); err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+	}
+	if r.Power == nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: "this agent was built without " + task.Name}
+	}
+	check := r.PowerCheck
+	if check == nil {
+		check = power.Checker{}.Check
+	}
+	if err := check(ctx); err != nil {
+		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
+	}
+	r.Power.Arm(power.ActionFor(task.Name))
+	return client.Report{Status: "done", ExitCode: &zero, Output: power.Armed(task.Name)}
 }

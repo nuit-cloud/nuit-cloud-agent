@@ -228,6 +228,8 @@ type Collector struct {
 	FileExists func(path string) bool
 	// Now is the time trust is observed at; nil is time.Now.
 	Now func() time.Time
+	// ProcRoot is where /proc is (the boot observation reads sys/kernel/random/boot_id and stat under it); "" means the boot is not read.
+	ProcRoot string
 }
 
 // RunError is a command that failed: its exit code (-1 when it did not exit on its own or could not be started), the tail of its stderr
@@ -270,7 +272,7 @@ func Real() Collector {
 		b, err := os.ReadFile(FirewallRules)
 		return string(b), err
 	}, ReadIngressState: readIngressState, ListDir: listFiles, RuntimeKubeletDir: realRuntimeKubeletDir, VolumesRoot: volume.DefaultRoot,
-		EventsJournal: EventsJournal, TrustExec: cmdrec.Run, FileExists: fileExists}
+		EventsJournal: EventsJournal, TrustExec: cmdrec.Run, FileExists: fileExists, ProcRoot: "/proc"}
 }
 
 // realRuntimeKubeletDir reads the environment of the runtime's running containerd (systemd's main process of containerd-ocisaas): the
@@ -329,7 +331,7 @@ func realInterfaces() []Interface {
 
 // Known says whether this agent can collect a kind. A kind the platform asks for that is not here is simply not sent.
 func (c Collector) Known(kind string) bool {
-	return kind == Network || kind == Clock || kind == Runtime || kind == DNS || kind == TaskKeys || kind == Firewall || kind == Ingress
+	return kind == Network || kind == Clock || kind == Runtime || kind == DNS || kind == TaskKeys || kind == Firewall || kind == Ingress || kind == Boot
 }
 
 // Collect reads one kind: what is sent as the observation's `data`, and its version. The version is a digest of what the fact *is*, so a fact that has
@@ -367,6 +369,9 @@ func (c Collector) Collect(ctx context.Context, kind string) (any, string, error
 			return nil, "", nil
 		}
 		return facts, facts.version(), nil
+	}
+	if kind == Boot {
+		return c.boot()
 	}
 	if kind != Network {
 		return nil, "", nil

@@ -230,7 +230,8 @@ func TestEveryKindsVersionIsOneThePlatformKeeps(t *testing.T) {
 		TrustedKeyIDs:    func() []string { return []string{"fe812c12f3ab4ce6"} },
 		ReadIngressState: ingressRecord(goodIngressSettings, ingressRev),
 	}
-	for _, kind := range []string{Network, Clock, Runtime, DNS, TaskKeys, Firewall, Ingress} {
+	c.ProcRoot = bootProc(t, goodBootID+"\n", procStat)
+	for _, kind := range []string{Network, Clock, Runtime, DNS, TaskKeys, Firewall, Ingress, Boot} {
 		_, v, err := c.Collect(context.Background(), kind)
 		if err != nil || !versionOK.MatchString(v) {
 			t.Errorf("%s: version %q (%v)", kind, v, err)
@@ -293,7 +294,8 @@ func TestEveryKindTheAgentCanCollectIsOneItSaysItKnows(t *testing.T) {
 		TrustedKeyIDs:    func() []string { return []string{"fe812c12f3ab4ce6"} },
 		ReadIngressState: ingressRecord(goodIngressSettings, ingressRev),
 	}
-	for _, kind := range []string{Network, Clock, Runtime, DNS, TaskKeys, Firewall, Ingress} {
+	c.ProcRoot = bootProc(t, goodBootID+"\n", procStat)
+	for _, kind := range []string{Network, Clock, Runtime, DNS, TaskKeys, Firewall, Ingress, Boot} {
 		if !c.Known(kind) {
 			t.Errorf("%s is not a known kind", kind)
 		}
