@@ -480,8 +480,10 @@ case "$1 ${2:-}" in
     grep -Fqx ocisaas0 "$STATE/ip-links" || sel="$(printf '%s\n' "$sel" | sed 's/iif ocisaas0 /iif ocisaas0 [detached] /')"
     case "$sel" in "from "*) printf '%s:\t%s\n' "$pr" "$sel" ;; *) printf '%s:\tfrom all %s\n' "$pr" "$sel" ;; esac >>"$STATE/ip-rules" ;;
   "rule del")
+    # as the kernel does (rule_find, net/core/fib_rules.c): a selector that names no iif matches a rule whatever its iif, and the first
+    # such rule in the list goes (rules of one priority are kept in the order they were added, as this file keeps them)
     echo "ip $*" >>"$CALLS"; shift 2; r="$*"; sel="${r% priority *}"; case "$sel" in "from "*) ;; *) sel="from all $sel" ;; esac
-    awk -v s="$sel" '{ l = $0; sub(/ \[detached\]/, "", l); sub(/^[0-9]+:\t/, "", l); if (!gone && l == s) { gone = 1; next } print }' "$STATE/ip-rules" >"$STATE/ip-rules.new"
+    awk -v s="$sel" '{ l = $0; sub(/ \[detached\]/, "", l); sub(/^[0-9]+:\t/, "", l); if (s !~ / iif /) sub(/ iif [^ ]+/, "", l); if (!gone && l == s) { gone = 1; next } print }' "$STATE/ip-rules" >"$STATE/ip-rules.new"
     mv "$STATE/ip-rules.new" "$STATE/ip-rules" ;;
   *) exec "$(dirname "$0")/ip-base" "$@" ;;
 esac
@@ -523,21 +525,28 @@ rule_set_of() { sed 's/^[0-9]*:[[:space:]]*//' "$1" | sort; }
 # (or from a container on the bridge given, such as docker0) is routed by: a reply to a connection that arrived on that interface (after
 # DNAT to the pod or container), or, for "pod", traffic the pod started. With no destination it goes to an address outside every
 # connected network; a destination given is one inside a connected network (the management VLAN's, the tenant VLAN's, the pods' own,
-# Docker's).
+# Docker's). Its source is the pod's or container's own address (10.89.x, 172.30.x), inside no "from" rule's network.
 # route_of local [destination] <source>: a packet the machine sends itself from that source address (its routing after Docker's OUTPUT
 # DNAT, which keeps the source: `curl 10.32.0.12:8080` on the machine; or docker-proxy's reply to a container that connected to that
-# address). It has no mark (the CONNMARK restore is in PREROUTING, which such a packet never passes) and comes in on lo.
+# address). It has no mark (the CONNMARK restore is in PREROUTING, which such a packet never passes) and comes in on lo (an output route
+# lookup is made with the loopback interface as its input, flowi4_iif = LOOPBACK_IFINDEX).
+# route_of in <interface> <destination> <source>: a packet the machine forwards, arriving on that interface from that source (a reply to
+# a connection a pod started, after the masquerade is undone in PREROUTING: its destination is the pod's own address). It is not the
+# first packet of its connection and its connection has no mark, so no mark is set or restored.
 # A small model of the kernel over the stubs' state: the connection's CONNMARK (set-mark rules, on its first packet), the packet mark
 # (restore-mark rules, on the packet from the bridge), then the policy rules by priority (local and default never hold such an address;
-# a "to" rule matches only a destination inside its network; the main table with suppress_prefixlength 0 is passed over for an address
-# outside every route of the main table other than its default ($STATE/ip-routes: the connected networks, and a Docker bridge's route
-# when a test adds one), and used for one inside; a "from <address>" rule matches only a local packet from that address, and
-# a "from <network>" rule (the platform services network's 1033, "from 10.32.0.0/24") one from any address inside that network: a
-# packet from a pod or container still has its own source when it is routed, and the reply's source becomes the published address only
-# after routing, in POSTROUTING; a table of its own, $STATE/ip-t<table>, with a "throw <network>" route for the destination ends the
-# lookup there, and the next rule is tried).
+# a rule with an iif matches only a packet that arrived on it, "iif lo" only one the machine sends itself; a "to" rule matches only a
+# destination inside its network; a "from <address>" rule matches only a packet from that address, and a "from <network>" rule one from
+# any address inside that network, whatever it arrived on unless the rule also names an iif (the kernel checks a rule's iif only when it
+# has one: fib_rule_match, net/core/fib_rules.c; and the source for every packet: fib4_rule_match, net/ipv4/fib_rules.c); a packet from a
+# pod or container still has its own source when it is routed, and the reply's source becomes the published address only after
+# routing, in POSTROUTING; the main table with suppress_prefixlength 0 is passed over for an address outside every route of the main
+# table other than its default ($STATE/ip-routes: the connected networks, and a Docker bridge's route when a test adds one), and used
+# for one inside; a table of its own, $STATE/ip-t<table>, with a "throw <network>" route for the destination ends the lookup there,
+# and the next rule is tried).
 route_of() {
-  awk -v arr="$1" -v dst="${2:-}" -v via="${3:-ocisaas0}" -v ipt="$STATE/iptables" -v st="$STATE" '
+  if [ "$1" = in ]; then set -- "in" "$3" "$2" "$4"; fi   # in <interface> <destination> <source> -> arr=in, dst, via=<interface>, src
+  awk -v arr="$1" -v dst="${2:-}" -v via="${3:-ocisaas0}" -v isrc="${4:-}" -v ipt="$STATE/iptables" -v st="$STATE" '
     function num(a,  o) { split(a, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
     function inside(a, net,  b) { b = 2 ^ (32 - substr(net, index(net, "/") + 1)); return int(num(a) / b) == int(num(substr(net, 1, index(net, "/") - 1)) / b) }
     FILENAME == ipt { T[++nt] = $0; next }
@@ -551,8 +560,9 @@ route_of() {
     END {
       cm = ""; fw = ""; src = ""
       if (arr == "local") { src = via; via = "lo" }
+      if (arr == "in") src = isrc
       for (i = 1; i <= nt; i++) { n = split(T[i], w, " "); neg = (w[1] == "!"); ifc = w[neg + 2]
-        if (T[i] ~ /--set-mark/ && arr != "pod" && arr != "local" && ((!neg && ifc == arr) || (neg && ifc != arr))) cm = w[n] }
+        if (T[i] ~ /--set-mark/ && arr != "pod" && arr != "local" && arr != "in" && ((!neg && ifc == arr) || (neg && ifc != arr))) cm = w[n] }
       for (i = 1; i <= nt; i++) { n = split(T[i], w, " "); neg = (w[1] == "!"); ifc = w[neg + 2]; m = ""
         for (j = 1; j <= n; j++) if (w[j] == "--mark") m = w[j + 1]
         if (T[i] ~ /--restore-mark/ && cm != "" && m == cm && ((!neg && ifc == via) || (neg && ifc != via))) fw = cm }
@@ -1355,8 +1365,8 @@ grep -q 'done    ncs_platform_vlan' "$tmp/out" && grep -q '^# Managed by the nui
   && grep -qxF '    post-up ip route replace default via 10.32.0.1 dev eth0.32 table 132' "$pf" && grep -qxF '    post-up ip route replace 10.32.0.0/24 dev eth0.32 src 10.32.0.12 table 132' "$pf" \
   && grep -qxF '    post-up ip route replace throw 172.30.0.0/16 table 132' "$pf" && ! grep -q 'throw' "$f" \
   && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from all fwmark 0x20 lookup 132' || ip rule add fwmark 0x20 lookup 132 priority 1032" "$pf" \
-  && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from 10\.32\.0\.0/24 lookup 132' || ip rule add from 10.32.0.0/24 lookup 132 priority 1033" "$pf" \
-  && grep -qxF '    pre-down ip rule del from 10.32.0.0/24 lookup 132 2>/dev/null || true' "$pf" && ! grep -q '10\.32\.0\.12 lookup\|10.32.0.12 lookup' "$pf" \
+  && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from 10\.32\.0\.0/24 iif lo ([[]detached[]] )?lookup 132' || ip rule add from 10.32.0.0/24 iif lo lookup 132 priority 1033" "$pf" \
+  && grep -qxF '    pre-down ip rule del from 10.32.0.0/24 iif lo lookup 132 2>/dev/null || true' "$pf" && ! grep -q '10\.32\.0\.12 lookup\|10.32.0.12 lookup' "$pf" \
   && grep -qxF '    post-up iptables -t mangle -C PREROUTING -i eth0.32 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x20 2>/dev/null || iptables -t mangle -A PREROUTING -i eth0.32 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x20' "$pf" \
   && grep -qxF '    post-up iptables -t mangle -C PREROUTING ! -i eth0.32 -m connmark --mark 0x20 -j CONNMARK --restore-mark 2>/dev/null || iptables -t mangle -A PREROUTING ! -i eth0.32 -m connmark --mark 0x20 -j CONNMARK --restore-mark' "$pf" \
   && ! grep -q 'ocisaas0\|lookup 105\|0x5 \|lookup main' "$pf" \
@@ -1364,7 +1374,7 @@ grep -q 'done    ncs_platform_vlan' "$tmp/out" && grep -q '^# Managed by the nui
   && [ -f "$ROOT/var/lib/nuit-cloud-agent/address/platform-vlan/rollback.sh" ] && [ ! -e "$ROOT/var/lib/nuit-cloud-agent/address/platform-vlan/armed" ] \
   && grep -qx 'eth0.32 10.32.0.12/24' "$STATE/ip-addrs" && grep -qx 'eth0 10.10.10.170/24' "$STATE/ip-addrs" \
   && ok "ncs_platform_vlan: its own file (nuit-cloud-vlan32), rp_filter 2, table 132 by its gateway, to its own network and throwing the platform's Docker's networks (not the tenant VLAN's file), mark 0x20, its own rollback unit and state, no pod rules" || { cat "$tmp/out"; cat "$pf"; cat "$CALLS"; bad "psn apply result"; }
-grep -qxF "$(printf '1032:\tfrom all fwmark 0x20 lookup 132')" "$STATE/ip-rules" && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 lookup 132')" "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
+grep -qxF "$(printf '1032:\tfrom all fwmark 0x20 lookup 132')" "$STATE/ip-rules" && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 iif lo lookup 132')" "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
   && [ "$(sort "$STATE/ip-t132")" = "$t132" ] \
   && [ "$(grep -v 'lookup 132' "$STATE/ip-rules" | sed 's/^[0-9]*:[[:space:]]*//' | sort)" = "$tenant_rules" ] && [ "$(grep -v '0x20' "$STATE/iptables")" = "$tenant_ipt" ] && [ "$(cat "$STATE/ip-t105")" = "$tenant_t105" ] \
   && ok "ncs_platform_vlan: rules 1032 (fwmark 0x20) and 1033 (from its network, 10.32.0.0/24) to table 132 are in place, and the tenant VLAN's rules, marks and table 105 are as they were" || { cat "$STATE/ip-rules" "$STATE/ip-t132" "$STATE/iptables"; bad "psn rules"; }
@@ -1388,7 +1398,7 @@ vlan_run --check >/dev/null 2>&1 && bad "a stale pod rule passed the tenant chec
   && psn_run --check >/dev/null 2>&1 && ok "ncs_platform_vlan: its pruning removes a stale rule to table 132 (an address it had before) and nothing of the tenant VLAN's, a stale pod rule included" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "psn prune scope"; }
 printf '1033:\tfrom 10.32.0.11 lookup 132\n' >>"$STATE/ip-rules"
 : >"$CALLS"; vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "tenant prune beside psn"; }
-! grep -q 'to 10.21.0.0/24 iif ocisaas0' "$STATE/ip-rules" && grep -q 'from 10.32.0.11 lookup 132' "$STATE/ip-rules" && grep -qxF "$(printf '1032:\tfrom all fwmark 0x20 lookup 132')" "$STATE/ip-rules" && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 lookup 132')" "$STATE/ip-rules" \
+! grep -q 'to 10.21.0.0/24 iif ocisaas0' "$STATE/ip-rules" && grep -q 'from 10.32.0.11 lookup 132' "$STATE/ip-rules" && grep -qxF "$(printf '1032:\tfrom all fwmark 0x20 lookup 132')" "$STATE/ip-rules" && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 iif lo lookup 132')" "$STATE/ip-rules" \
   && ! grep -q 'ip rule del .*lookup 132' "$CALLS" && [ "$(grep -c '0x20' "$STATE/iptables")" = 2 ] \
   && ok "ncs_vlan beside it: the tenant VLAN's pruning removes its stale pod rule and no rule to table 132, the platform's stale one included" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "tenant prune scope"; }
 psn_run >/dev/null 2>&1 && psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 && ok "both VLANs on one machine: each check clean after both applied" || bad "both clean"
@@ -1400,7 +1410,7 @@ psn_run --check >/dev/null 2>&1 && bad "the platform services network without it
 before_addrs="$(sort "$STATE/ip-addrs")"
 psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn live"; }
 grep -q 'done    ncs_platform_vlan' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip link' "$CALLS" && [ "$(sort "$STATE/ip-addrs")" = "$before_addrs" ] && grep -q 'post-up ip addr add 10.32.0.20/24 dev eth0.32' "$pf" \
-  && grep -qx 'ip rule add fwmark 0x20 lookup 132 priority 1032' "$CALLS" && grep -qx 'ip rule add from 10.32.0.0/24 lookup 132 priority 1033' "$CALLS" && [ "$(grep -c '0x20' "$STATE/iptables")" = 2 ] \
+  && grep -qx 'ip rule add fwmark 0x20 lookup 132 priority 1032' "$CALLS" && grep -qx 'ip rule add from 10.32.0.0/24 iif lo lookup 132 priority 1033' "$CALLS" && [ "$(grep -c '0x20' "$STATE/iptables")" = 2 ] \
   && grep -q "eth0.32 was up already and was left up; changed as it runs: 2 routing rule(s) added (stale rules removed: 0 policy, 0 mangle), table 132's routes written (3), 2 mark rule(s) added, 0 address(es)" "$tmp/out" && psn_run --check >/dev/null 2>&1 \
   && ok "ncs_platform_vlan: on an interface that is up, its rules, marks and table are put back as it runs (no ifup), and the tenant-address task's line in its file is kept" || { cat "$tmp/out"; cat "$CALLS"; bad "psn live result"; }
 # Service addresses (nuit-cloud/nuit-cloud#251): container-management leases 10.32.0.20 to .254 to platform services on the platform's
@@ -1461,8 +1471,8 @@ grep -v 'throw' "$pf" >"$pf.new"; mv "$pf.new" "$pf"; : >"$CALLS"
 psn_run --check >/dev/null 2>&1 && bad "a file without the throw passed the check (it would be lost at the next boot)"
 psn_run >"$tmp/out" 2>&1 && cmp -s "$pf" "$tmp/psn.thrown" && psn_run --check >/dev/null 2>&1 && ! grep -q 'ip rule' "$CALLS" \
   && ok "ncs_platform_vlan: a file without the throw is drift, and the apply writes it back" || { cat "$tmp/out"; cat "$CALLS"; diff "$tmp/psn.thrown" "$pf"; bad "psn throw in the file"; }
-# Service addresses' own traffic (nuit-cloud/nuit-cloud#251, 13 Dec 2026): rule 1033 is "from 10.32.0.0/24", the whole platform services
-# network, so what the machine itself sends from a service address the tenant-address task took (a daemon on the machine listening on
+# Service addresses' own traffic (nuit-cloud/nuit-cloud#251, 13 Dec 2026): rule 1033 is "from 10.32.0.0/24 iif lo", the whole platform
+# services network (for what the machine sends itself; iif lo since 14 Dec 2026, below), so what the machine itself sends from a service address the tenant-address task took (a daemon on the machine listening on
 # it, as the Ingress Service's nginx on 10.32.0.254) goes by table 132 too: to a client beyond the network by VLAN 32's gateway (the
 # internet, the control plane, the tenant VLAN's hosts, which reach it only through the router), to the network's own hosts by its
 # route in table 132, to a container by the main table (the throw). The machine's other addresses, and a container's own traffic
@@ -1473,20 +1483,32 @@ psn_run >"$tmp/out" 2>&1 && cmp -s "$pf" "$tmp/psn.thrown" && psn_run --check >/
   && [ "$(route_of docker0 "" docker0)" = main ] && [ "$(route_of eth0.32 "" docker0)" = 132 ] \
   && ok "ncs_platform_vlan: what the machine sends from a service address (10.32.0.254, 10.32.0.20) goes by table 132, to a container by main (the throw); its management and tenant VLAN addresses, and a container's own traffic, by main" \
   || bad "from a service address by $(route_of local "" 10.32.0.254), to the tenant VLAN by $(route_of local 10.20.0.50 10.32.0.254), to a container by $(route_of local 172.30.128.2 10.32.0.254); from the management address by $(route_of local "" 10.10.10.170), a container's own by $(route_of docker0 "" docker0)"
+# old_psn <selector> <regex>: the platform services network's file and rules as an older agent left them, with rule 1033 "<selector>" (its
+# post-up line finding it by <regex>, its pre-down line taking it away), from the file and rules the current one makes ($tmp/psn.net and
+# $STATE/ip-rules): $tmp/psn.old and $tmp/rules.old, both put in place. The regex is passed in the environment, so awk keeps its backslashes.
+old_psn() {
+  OSEL="$1" ORE="$2" awk '
+    / priority 1033$/ && /^    post-up ip -4 rule show / { printf "    post-up ip -4 rule show | grep -Ewq \047%s\047 || ip rule add %s priority 1033\n", ENVIRON["ORE"], ENVIRON["OSEL"]; next }
+    $0 == "    pre-down ip rule del from 10.32.0.0/24 iif lo lookup 132 2>/dev/null || true" { printf "    pre-down ip rule del %s 2>/dev/null || true\n", ENVIRON["OSEL"]; next }
+    { print }' "$tmp/psn.net" >"$tmp/psn.old"
+  grep -vF 'from 10.32.0.0/24 iif lo lookup 132' "$STATE/ip-rules" >"$tmp/rules.old"; printf '1033:\t%s\n' "$1" >>"$tmp/rules.old"
+  cp "$tmp/psn.old" "$pf"; cp "$tmp/rules.old" "$STATE/ip-rules"
+}
 # A machine an agent up to 0.4.44 set up: rule 1033 is "from 10.32.0.12" (its own address alone), in place and in the file. A daemon's
 # reply from a service address then went by the main table (the asymmetric path). That rule is drift; the apply adds the network's
 # rule first and then removes the old one as stale, as it runs, and writes the file again; a second apply changes nothing.
-cp "$pf" "$tmp/psn.net"; cp "$STATE/ip-t132" "$tmp/t132.net"
-grep -v 'from 10.32.0.0/24 lookup 132' "$STATE/ip-rules" >"$tmp/rules.old"; printf '1033:\tfrom 10.32.0.12 lookup 132\n' >>"$tmp/rules.old"; cp "$tmp/rules.old" "$STATE/ip-rules"
-sed -e 's#from 10\\\.32\\\.0\\\.0/24 lookup 132#from 10\\.32\\.0\\.12 lookup 132#' -e 's#from 10\.32\.0\.0/24 lookup 132#from 10.32.0.12 lookup 132#g' "$tmp/psn.net" >"$tmp/psn.old"; cp "$tmp/psn.old" "$pf"
-[ "$(grep -c '10.32.0.0/24 lookup' "$pf")" = 0 ] && [ "$(grep -c 'from 10.32.0.12 lookup 132\|from 10\\.32\\.0\\.12 lookup 132' "$pf")" = 2 ] || { cat "$pf"; bad "the old file was not made as an older agent wrote it"; }
+cp "$pf" "$tmp/psn.net"; cp "$STATE/ip-t132" "$tmp/t132.net"; cp "$STATE/ip-rules" "$tmp/rules.net"
+old_psn 'from 10.32.0.12 lookup 132' 'from 10\.32\.0\.12 lookup 132'
+[ "$(grep -c 'from 10.32.0.0/24' "$pf")" = 0 ] && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from 10\.32\.0\.12 lookup 132' || ip rule add from 10.32.0.12 lookup 132 priority 1033" "$pf" \
+  && grep -qxF '    pre-down ip rule del from 10.32.0.12 lookup 132 2>/dev/null || true' "$pf" && [ "$(diff "$tmp/psn.net" "$pf" | grep -c '^[<>]')" = 4 ] \
+  || { cat "$pf"; bad "the old file was not made as an older agent wrote it"; }
 [ "$(route_of local "" 10.32.0.254)" = main ] && [ "$(route_of local "" 10.32.0.12)" = 132 ] || bad "with the old rule, from a service address by $(route_of local "" 10.32.0.254), not main"
 : >"$CALLS"; psn_run --check >"$tmp/out" 2>&1 && bad "the old source rule (from its own address alone) passed the check"
 grep -q 'DRIFT   ncs_platform_vlan' "$tmp/out" && [ ! -s "$CALLS" ] || { cat "$tmp/out"; cat "$CALLS"; bad "psn old source rule check"; }
 psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn old source rule apply"; }
 grep -q 'done    ncs_platform_vlan' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip link\|ip addr\|ip route\|iptables' "$CALLS" \
-  && [ "$(grep -n 'ip rule' "$CALLS" | cut -d: -f2-)" = "$(printf '%s\n' 'ip rule add from 10.32.0.0/24 lookup 132 priority 1033' 'ip rule del from 10.32.0.12 lookup 132 priority 1033')" ] \
-  && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 lookup 132')" "$STATE/ip-rules" && ! grep -q 'from 10.32.0.12 ' "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
+  && [ "$(grep -n 'ip rule' "$CALLS" | cut -d: -f2-)" = "$(printf '%s\n' 'ip rule add from 10.32.0.0/24 iif lo lookup 132 priority 1033' 'ip rule del from 10.32.0.12 lookup 132 priority 1033')" ] \
+  && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 iif lo lookup 132')" "$STATE/ip-rules" && ! grep -q 'from 10.32.0.12 ' "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
   && cmp -s "$pf" "$tmp/psn.net" && cmp -s "$STATE/ip-t132" "$tmp/t132.net" \
   && grep -q "changed as it runs: 1 routing rule(s) added (stale rules removed: 1 policy, 0 mangle), table 132's routes unchanged, 0 mark rule(s) added" "$tmp/out" \
   && psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 && [ "$(route_of local "" 10.32.0.254)" = 132 ] && [ "$(route_of local 172.30.128.2 10.32.0.254)" = main ] \
@@ -1498,12 +1520,65 @@ grep -q 'done    ncs_platform_vlan' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip 
 cp "$tmp/rules.old" "$STATE/ip-rules"; cp "$tmp/psn.old" "$pf"; : >"$CALLS"; touch "$STATE/curl-fail"
 psn_run >"$tmp/out" 2>&1 && bad "an unproved change of the source rule was kept"
 grep -q 'FAILED  ncs_platform_vlan' "$tmp/out" && grep -q 'undoing the platform services network change' "$tmp/out" \
-  && grep -qx 'ip rule del from 10.32.0.0/24 lookup 132 priority 1033' "$CALLS" && grep -qx 'ip rule add from 10.32.0.12 lookup 132 priority 1033' "$CALLS" \
+  && grep -qx 'ip rule del from 10.32.0.0/24 iif lo lookup 132 priority 1033' "$CALLS" && grep -qx 'ip rule add from 10.32.0.12 lookup 132 priority 1033' "$CALLS" \
   && [ "$(rule_set)" = "$(sed 's/^[0-9]*:[[:space:]]*//' "$tmp/rules.old" | sort)" ] && grep -qxF "$(printf '1033:\tfrom 10.32.0.12 lookup 132')" "$STATE/ip-rules" \
   && cmp -s "$pf" "$tmp/psn.old" && cmp -s "$STATE/ip-t132" "$tmp/t132.net" && vlan_run --check >/dev/null 2>&1 \
   && ok "ncs_platform_vlan: a change of the source rule the platform cannot be reached after is undone: the old rule and file are back, the network's rule is gone, the tenant VLAN untouched" \
   || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; diff "$tmp/psn.old" "$pf"; bad "psn source rule rollback"; }
 rm -f "$STATE/curl-fail"; psn_run >/dev/null 2>&1 && cmp -s "$pf" "$tmp/psn.net" && psn_run --check >/dev/null 2>&1 || bad "psn after the source rule rollback"
+# A machine agent 0.4.45 or 0.4.46 set up: rule 1033 is "from 10.32.0.0/24" with no iif (nuit-cloud/nuit-cloud#251, 14 Dec 2026). The
+# kernel checks a rule's iif only when it has one, so it caught what the machine forwards too: on a machine with VLAN 32, a DNS reply from
+# 10.32.0.21 (a platform resolver on another machine) to a pod comes back through the router on the tenant VLAN (eth0.5), is
+# de-masqueraded to the pod's address (10.89.0.5), and went out of VLAN 32 by table 132's default; the pod never had it. With "iif lo" it
+# is routed by the main table (the pods' bridge), and what the machine sends itself from 10.32.0.254 (the Ingress Service's nginx) and
+# 10.32.0.13 still goes by 132.
+fwd_ok() { [ "$(route_of in eth0.5 10.89.0.5 10.32.0.21)" = main ] && [ "$(route_of in eth0 10.89.0.5 10.32.0.21)" = main ] && [ "$(route_of in eth0.32 10.89.0.5 10.32.0.21)" = main ]; }
+local_ok() { [ "$(route_of local "" 10.32.0.254)" = 132 ] && [ "$(route_of local "" 10.32.0.13)" = 132 ] && [ "$(route_of local 10.20.0.50 10.32.0.254)" = 132 ] && [ "$(route_of local 172.30.128.2 10.32.0.254)" = main ]; }
+fwd_ok && local_ok && [ "$(route_of eth0.32 "" docker0)" = 132 ] && [ "$(route_of eth0.5)" = 105 ] && [ "$(route_of pod 10.32.0.21)" = 105 ] \
+  && ok "ncs_platform_vlan: a packet the machine forwards from 10.32.0.21 to a pod (10.89.0.5), arriving on the tenant VLAN, goes by main, not 132; what it sends itself from 10.32.0.254 and 10.32.0.13 still by 132; replies by the marks as before" \
+  || bad "forwarded from 10.32.0.21 to a pod by $(route_of in eth0.5 10.89.0.5 10.32.0.21), local from 10.32.0.254 by $(route_of local "" 10.32.0.254), from 10.32.0.13 by $(route_of local "" 10.32.0.13)"
+# 0.4.45's rule, in place and in the file: the model shows the fault (the forwarded reply by 132), so the test above fails against it
+old_psn 'from 10.32.0.0/24 lookup 132' 'from 10\.32\.0\.0/24 lookup 132'
+[ "$(route_of in eth0.5 10.89.0.5 10.32.0.21)" = 132 ] && ! fwd_ok && local_ok || bad "with 0.4.45's rule the forwarded reply went by $(route_of in eth0.5 10.89.0.5 10.32.0.21), not 132 (the fault)"
+grep -qxF "    post-up ip -4 rule show | grep -Ewq 'from 10\.32\.0\.0/24 lookup 132' || ip rule add from 10.32.0.0/24 lookup 132 priority 1033" "$pf" \
+  && grep -qxF '    pre-down ip rule del from 10.32.0.0/24 lookup 132 2>/dev/null || true' "$pf" && ! grep -q 'iif lo' "$pf" && [ "$(grep -c '^1033:' "$STATE/ip-rules")" = 1 ] \
+  || { cat "$pf"; cat "$STATE/ip-rules"; bad "the file and rules were not made as agent 0.4.45 left them"; }
+: >"$CALLS"; psn_run --check >"$tmp/out" 2>&1 && bad "0.4.45's source rule (no iif) passed the check"
+grep -q 'DRIFT   ncs_platform_vlan' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_platform_vlan: 0.4.45's source rule (from 10.32.0.0/24, no iif) is drift, and --check changes nothing" || { cat "$tmp/out"; cat "$CALLS"; bad "psn 0.4.45 rule check"; }
+# the apply adds the rule with "iif lo" first, then deletes the old one by its selector, which names no iif: the kernel takes the first
+# rule matching the rest of it (the stub's rule del does the same), the old one, added first; no ifup, no address or route touched
+psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn 0.4.45 rule apply"; }
+grep -q 'done    ncs_platform_vlan' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip link\|ip addr\|ip route\|iptables' "$CALLS" \
+  && [ "$(grep -n 'ip rule' "$CALLS" | cut -d: -f2-)" = "$(printf '%s\n' 'ip rule add from 10.32.0.0/24 iif lo lookup 132 priority 1033' 'ip rule del from 10.32.0.0/24 lookup 132 priority 1033')" ] \
+  && [ "$(grep '^1033:' "$STATE/ip-rules")" = "$(printf '1033:\tfrom 10.32.0.0/24 iif lo lookup 132')" ] && [ "$(psn_rules)" = 2 ] && [ "$(rule_set)" = "$(rule_set_of "$tmp/rules.net")" ] \
+  && cmp -s "$pf" "$tmp/psn.net" && cmp -s "$STATE/ip-t132" "$tmp/t132.net" \
+  && grep -q "changed as it runs: 1 routing rule(s) added (stale rules removed: 1 policy, 0 mangle), table 132's routes unchanged, 0 mark rule(s) added, 0 address(es)" "$tmp/out" \
+  && psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 && fwd_ok && local_ok \
+  && ok "ncs_platform_vlan: from 0.4.45's rule the apply adds 1033 with iif lo, then removes the old one (not the new), as it runs with no ifup or address change, and rewrites the file; the forwarded reply then goes by main" \
+  || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; diff "$tmp/psn.net" "$pf"; bad "psn 0.4.45 rule replaced"; }
+: >"$CALLS"; psn_run >"$tmp/out" 2>&1 && [ ! -s "$CALLS" ] && cmp -s "$pf" "$tmp/psn.net" && psn_run --check >/dev/null 2>&1 && [ "$(rule_set)" = "$(rule_set_of "$tmp/rules.net")" ] \
+  && ok "ncs_platform_vlan: with 1033 iif lo in place, a second apply changes nothing and the check is clean" || { cat "$tmp/out"; cat "$CALLS"; bad "psn iif lo idempotent"; }
+# the same, when the platform cannot be reached afterwards: 0.4.45's rule and file come back, the rule with iif lo goes
+old_psn 'from 10.32.0.0/24 lookup 132' 'from 10\.32\.0\.0/24 lookup 132'; : >"$CALLS"; touch "$STATE/curl-fail"
+psn_run >"$tmp/out" 2>&1 && bad "an unproved change of 0.4.45's source rule was kept"
+grep -q 'FAILED  ncs_platform_vlan' "$tmp/out" && grep -q 'undoing the platform services network change' "$tmp/out" \
+  && grep -qx 'ip rule del from 10.32.0.0/24 iif lo lookup 132 priority 1033' "$CALLS" && grep -qx 'ip rule add from 10.32.0.0/24 lookup 132 priority 1033' "$CALLS" \
+  && [ "$(rule_set)" = "$(rule_set_of "$tmp/rules.old")" ] && [ "$(grep '^1033:' "$STATE/ip-rules")" = "$(printf '1033:\tfrom 10.32.0.0/24 lookup 132')" ] \
+  && cmp -s "$pf" "$tmp/psn.old" && cmp -s "$STATE/ip-t132" "$tmp/t132.net" && vlan_run --check >/dev/null 2>&1 && ! grep -q '^ifup\|^ifdown' "$CALLS" \
+  && ok "ncs_platform_vlan: a change from 0.4.45's rule the platform cannot be reached after is undone: its rule and file are back, the rule with iif lo is gone, the tenant VLAN untouched" \
+  || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; diff "$tmp/psn.old" "$pf"; bad "psn 0.4.45 rule rollback"; }
+rm -f "$STATE/curl-fail"; psn_run >/dev/null 2>&1 && cmp -s "$pf" "$tmp/psn.net" && psn_run --check >/dev/null 2>&1 && fwd_ok || bad "psn after the 0.4.45 rule rollback"
+# both rules in place, the one with "iif lo" first (as when 0.4.45's rule was put back after it): deleting 0.4.45's rule by its selector, which
+# names no iif, takes the first, the new one (the kernel does so; checked on Linux 7.0). The apply sees its rule gone, adds it again (now
+# after the old one) and deletes the old one again, and ends with exactly its rules.
+grep -v '^1033:' "$tmp/rules.net" >"$tmp/rules.both"; printf '1033:\tfrom 10.32.0.0/24 iif lo lookup 132\n1033:\tfrom 10.32.0.0/24 lookup 132\n' >>"$tmp/rules.both"; cp "$tmp/rules.both" "$STATE/ip-rules"; : >"$CALLS"
+psn_run --check >/dev/null 2>&1 && bad "both 1033 rules in place passed the check"
+psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn both 1033 rules apply"; }
+grep -q 'done    ncs_platform_vlan' "$tmp/out" \
+  && [ "$(grep -n 'ip rule' "$CALLS" | cut -d: -f2-)" = "$(printf '%s\n' 'ip rule del from 10.32.0.0/24 lookup 132 priority 1033' 'ip rule add from 10.32.0.0/24 iif lo lookup 132 priority 1033' 'ip rule del from 10.32.0.0/24 lookup 132 priority 1033')" ] \
+  && [ "$(grep '^1033:' "$STATE/ip-rules")" = "$(printf '1033:\tfrom 10.32.0.0/24 iif lo lookup 132')" ] && [ "$(rule_set)" = "$(rule_set_of "$tmp/rules.net")" ] && psn_run --check >/dev/null 2>&1 && fwd_ok && local_ok \
+  && ok "ncs_platform_vlan: with the rule with iif lo before 0.4.45's, the kernel's delete takes the new one; the apply adds it again and deletes the old one, and ends with exactly its rules" \
+  || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "psn both 1033 rules"; }
 # the platform cannot be reached afterwards: everything this run added goes, and the tenant VLAN is untouched
 sed -i.bak '/lookup 132/d' "$STATE/ip-rules"; sed -i.bak '/0x20/d' "$STATE/iptables"; : >"$STATE/ip-t132"; cp "$pf" "$tmp/psn.before"; cp "$STATE/ip-rules" "$tmp/rules.before"; : >"$CALLS"; touch "$STATE/curl-fail"
 psn_run >"$tmp/out" 2>&1 && bad "an unproved platform services network change was kept"
@@ -1514,7 +1589,7 @@ rm -f "$STATE/curl-fail"
 # a new address on it, as it runs: the source rule is the network's and stays, the old address goes after the proof, table 132 follows
 psn_run >/dev/null 2>&1 || bad "psn before renumber"
 : >"$CALLS"; PSN_ADDR=10.32.0.13 psn_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "psn renumber"; }
-grep -qx '    address 10.32.0.13/24' "$pf" && ! grep -q 'ip rule' "$CALLS" && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 lookup 132')" "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
+grep -qx '    address 10.32.0.13/24' "$pf" && ! grep -q 'ip rule' "$CALLS" && grep -qxF "$(printf '1033:\tfrom 10.32.0.0/24 iif lo lookup 132')" "$STATE/ip-rules" && [ "$(psn_rules)" = 2 ] \
   && grep -qx 'eth0.32 10.32.0.13/24' "$STATE/ip-addrs" && ! grep -qx 'eth0.32 10.32.0.12/24' "$STATE/ip-addrs" && grep -qx '10.32.0.0/24 dev eth0.32 src 10.32.0.13' "$STATE/ip-t132" \
   && PSN_ADDR=10.32.0.13 psn_run --check >/dev/null 2>&1 && vlan_run --check >/dev/null 2>&1 \
   && ok "ncs_platform_vlan: a new address in the same network as it runs keeps the source rule (the network's), replaces table 132's route, and removes the old address after the proof" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules" "$STATE/ip-t132" "$STATE/ip-addrs"; bad "psn renumber result"; }

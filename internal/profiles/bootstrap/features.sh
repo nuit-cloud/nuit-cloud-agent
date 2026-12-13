@@ -1179,19 +1179,29 @@ VLAN_MARK="${VLAN_MARK:-0x5}"
 #   * its own file /etc/network/interfaces.d/nuit-cloud-vlan<id>, saying in its first line that ncs_platform_vlan manages it;
 #   * its own routing table (132) and CONNMARK (0x20): a connection that arrived on it is marked, the mark is restored on packets from
 #     other interfaces (a reply from a container), and "fwmark 0x20 lookup 132" (1032) sends those replies back by its gateway;
-#   * a source rule "from <its network> lookup 132" (1033, e.g. "from 10.32.0.0/24"): whatever the machine itself sends from any address
-#     in the platform services network leaves by it too. That is its own address and every service address the tenant-address task
-#     takes on its interface (10.32.0.20 to .254): a daemon on the machine itself listening on a service address (the Ingress Service's
-#     nginx, INGRESS_CONTAINER=host, on 10.32.0.254) answers a client beyond the network (the internet through the router's forward, the
-#     control plane, the tenant VLAN, the home networks) by VLAN 32's gateway, not by the main table's default route on the management
-#     VLAN with a 10.32 source (an asymmetric path the router drops). It matches only a packet whose source is already one of those
-#     addresses when it is routed (a socket bound to one, or accepted on one: an accepted TCP socket's source is the address the client
-#     connected to). A socket with no source of its own is routed first with none, which no "from" rule matches; the source is then
-#     taken from the route found (the management address for the main default route), so the machine's other traffic is not moved by
-#     it. A container's packets are routed with the container's own source (172.30.x), which Docker's NAT changes only after routing,
-#     in POSTROUTING, so neither a container's outbound traffic nor its replies are caught by it (replies to a connection that arrived
-#     on VLAN 32 go by the mark, 1032). In agent 0.4.44 and before the rule was "from <its own address>" alone; that rule is stale
-#     (drift), and an apply adds the network's rule and then removes it;
+#   * a source rule "from <its network> iif lo lookup 132" (1033, e.g. "from 10.32.0.0/24 iif lo"): whatever the machine itself sends
+#     from any address in the platform services network leaves by it too. That is its own address and every service address the
+#     tenant-address task takes on its interface (10.32.0.20 to .254): a daemon on the machine itself listening on a service address (the
+#     Ingress Service's nginx, INGRESS_CONTAINER=host, on 10.32.0.254) answers a client beyond the network (the internet through the
+#     router's forward, the control plane, the tenant VLAN, the home networks) by VLAN 32's gateway, not by the main table's default route
+#     on the management VLAN with a 10.32 source (an asymmetric path the router drops).
+#     A "from" rule with no iif matches every packet whose source is inside it when it is routed, whatever it arrived on: the kernel
+#     checks the rule's iif only when the rule has one (fib_rule_match, net/core/fib_rules.c), and the source for any packet
+#     (fib4_rule_match, net/ipv4/fib_rules.c). So "from 10.32.0.0/24" alone (agent 0.4.45) also caught packets the machine forwards: a DNS
+#     reply from 10.32.0.21 (a platform resolver on the other machine) to a pod, coming back through the router on the tenant VLAN and
+#     de-masqueraded in PREROUTING to the pod's 10.89 address, was sent out of VLAN 32 by table 132's default route, and the pod never
+#     had it. "iif lo" limits it to what the machine sends itself (ip-rule(8): iif loopback matches only locally originated packets):
+#     an output route lookup is made with the loopback interface as its input (flowi4_iif = LOOPBACK_IFINDEX, net/ipv4/route.c), so a
+#     socket bound to, or accepted on, a 10.32 address, docker-proxy, and a packet Docker's OUTPUT chain DNATs and the kernel routes
+#     again all still match, and a forwarded packet never does.
+#     It matches only a packet whose source is already one of those addresses when it is routed (a socket bound to one, or accepted on
+#     one: an accepted TCP socket's source is the address the client connected to). A socket with no source of its own is routed first
+#     with none, which no "from" rule matches; the source is then taken from the route found (the management address for the main
+#     default route), so the machine's other traffic is not moved by it. A container's packets arrive on Docker's bridge, not lo, and are
+#     routed with the container's own source (172.30.x), which Docker's NAT changes only after routing, in POSTROUTING, so neither a
+#     container's outbound traffic nor its replies are caught by it (replies to a connection that arrived on VLAN 32 go by the mark,
+#     1032). In agent 0.4.44 and before the rule was "from <its own address>" alone, and in 0.4.45 and 0.4.46 "from <its network>" with
+#     no iif; both are stale (drift), and an apply adds the rule with "iif lo" and then removes the old one;
 #   * table 132 holds "default via <gateway>" and the network's own route from its address, so the network's other hosts are reached
 #     directly, not through the router, and "throw <PLATFORM_DOCKER_NET>" (the platform's Docker's networks): a packet to a container
 #     keeps the source 10.32.0.x when the machine sends it to one of its addresses and Docker's OUTPUT chain DNATs it to the container
@@ -1204,7 +1214,8 @@ VLAN_MARK="${VLAN_MARK:-0x5}"
 #   * rp_filter=2 on its interface, as on the tenant VLAN;
 #   * no pod rules: pods reach the platform services network only through the router (their traffic goes by the tenant VLAN, 1045);
 #   * its own rollback unit (nuit-cloud-platform-vlan-rollback) and state directory ($ADDR_DIR/platform-vlan);
-#   * pruning of its own rules only: a rule to table 132 other than its two (the old "from <its address>" rule, or a network it had
+#   * pruning of its own rules only: a rule to table 132 other than its two (the old "from <its address>" rule, the old "from <its
+#     network>" rule with no iif, or a network it had
 #     before) is stale. The tenant VLAN's pruning only ever looks at rules from ocisaas0 to the main table and the old 0x31 mark, so
 #     neither removes the other's rules.
 # The tenant-address task's `post-up ip addr add` lines in its file are kept, as in the tenant VLAN's file.
@@ -1285,7 +1296,7 @@ vlan_rule_sel() { # vlan_rule_sel <p1|pv|pd|p2|pm|ps> -> the policy rule's selec
     pd) echo "to $PLATFORM_DOCKER_NET iif $VLAN_POD_IF lookup main suppress_prefixlength 0" ;;
     p2) echo "iif $VLAN_POD_IF lookup $V_TABLE" ;;
     pm) echo "fwmark $V_MARK lookup $V_TABLE" ;;
-    ps) echo "from $(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") lookup $V_TABLE" ;;
+    ps) echo "from $(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") iif lo lookup $V_TABLE" ;;
   esac
 }
 vlan_rule_prio() { case "$1" in p1) echo 1040 ;; pv) echo 1041 ;; pd) echo 1042 ;; p2) echo 1045 ;; pm) echo 1032 ;; ps) echo 1033 ;; esac; }
@@ -1296,7 +1307,7 @@ vlan_rule_re() { # vlan_rule_re <p1|pv|pd|p2|pm|ps> -> a grep -Ew pattern for th
     pd) echo "to $(vlan_re "$PLATFORM_DOCKER_NET") iif $VLAN_POD_IF ([[]detached[]] )?lookup main suppress_prefixlength 0" ;;
     p2) echo "iif $VLAN_POD_IF ([[]detached[]] )?lookup $V_TABLE" ;;
     pm) echo "from all fwmark $V_MARK lookup $V_TABLE" ;;
-    ps) echo "from $(vlan_re "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")") lookup $V_TABLE" ;;
+    ps) echo "from $(vlan_re "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")") iif lo ([[]detached[]] )?lookup $V_TABLE" ;;
   esac
 }
 # vlan_pod_stale -> each stale policy rule in place, as "<selector> priority <n>" (what "ip rule del" and "ip rule add" take): any rule
@@ -1318,8 +1329,13 @@ vlan_pod_stale() { # vlan_pod_stale [shown]
       sub(/^from all /, "", out); print out " priority " pr }'
 }
 # psn_stale [shown] -> each stale rule of the platform services network in place, as vlan_pod_stale gives them: any rule to its own table
-# other than exactly its mark's rule and its source rule (the old source rule from its own address alone, from agent 0.4.44 and before,
-# or one from a network it had before). Rules to any other table, the tenant VLAN's among them, are never given.
+# other than exactly its mark's rule and its source rule (the old source rule from its own address alone, from agent 0.4.44 and before;
+# the one from its network with no iif, from 0.4.45 and 0.4.46; or one from a network it had before). Rules to any other table, the tenant
+# VLAN's among them, are never given. The 0.4.45 rule is deleted by "ip rule del from <network> lookup 132 priority 1033", which names no
+# iif, and the kernel then takes the first rule that matches what it names whatever its iif (rule_find, net/core/fib_rules.c): that is the
+# old one, because the rule with "iif lo" was added after it at the same priority and the kernel keeps rules of one priority in the order
+# they were added (fib_nl_newrule). Both checked on Linux 7.0 with iproute2 6.15: with the old rule first the old one goes, with it second
+# the one with "iif lo" goes, which is why the apply checks its rules again after the pruning.
 psn_stale() { # psn_stale [shown]
   ip -4 rule show 2>/dev/null | awk -v shown="${1:-}" -v t="$V_TABLE" -v k1="from all $(vlan_rule_sel pm)" -v k2="$(vlan_rule_sel ps)" '
     $1 ~ /^[0-9]+:$/ {
@@ -1805,6 +1821,21 @@ ROLLBACK
     sh "$d/rollback.sh"
     if [ "$V_KIND" = platform ]; then echo "  could not remove the stale rules to table $V_TABLE, so the machine was put back" >&2
     else echo "  could not remove the stale routing rules (iif $VLAN_POD_IF lookup main, mark $VLAN_OLD_MGMT_MARK), so the machine was put back" >&2; fi
+    return 1
+  fi
+  # and the new rules are still there, with nothing stale left: "ip rule del" with a selector that names no iif takes the first rule
+  # that matches the rest of it (the platform services network's 0.4.45 source rule, beside the one with "iif lo"; see psn_stale), so
+  # the run proves it took the stale one rather than trusting the kernel's order. When it took the new one (it was before the stale
+  # one), the new one is added again, now after the stale one, and the stale one removed again; then it must hold.
+  _kept=1; for _ri in $V_ITEMS; do vlan_item_has "$_ri" || _kept=0; done
+  if [ "$_kept" = 0 ] || [ -n "$(vlan_stale)" ]; then
+    _kept=1
+    vlan_route_ensure "$d/added.rules" && vlan_route_prune "$d/removed.rules" "$d/meant" "$d/removed.mangle" || _kept=0
+    for _ri in $V_ITEMS; do vlan_item_has "$_ri" || _kept=0; done
+  fi
+  if [ "$_kept" = 0 ] || [ -n "$(vlan_stale)" ]; then
+    sh "$d/rollback.sh"
+    echo "  removing the stale routing rules did not leave exactly the rules meant in place, so the machine was put back" >&2
     return 1
   fi
 
