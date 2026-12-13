@@ -1147,19 +1147,34 @@ VLAN_MARK="${VLAN_MARK:-0x5}"
 #   * its own file /etc/network/interfaces.d/nuit-cloud-vlan<id>, saying in its first line that ncs_platform_vlan manages it;
 #   * its own routing table (132) and CONNMARK (0x20): a connection that arrived on it is marked, the mark is restored on packets from
 #     other interfaces (a reply from a container), and "fwmark 0x20 lookup 132" (1032) sends those replies back by its gateway;
-#   * a source rule "from <its address> lookup 132" (1033): what the machine itself sends from that address leaves by it too;
+#   * a source rule "from <its network> lookup 132" (1033, e.g. "from 10.32.0.0/24"): whatever the machine itself sends from any address
+#     in the platform services network leaves by it too. That is its own address and every service address the tenant-address task
+#     takes on its interface (10.32.0.20 to .254): a daemon on the machine itself listening on a service address (the Ingress Service's
+#     nginx, INGRESS_CONTAINER=host, on 10.32.0.254) answers a client beyond the network (the internet through the router's forward, the
+#     control plane, the tenant VLAN, the home networks) by VLAN 32's gateway, not by the main table's default route on the management
+#     VLAN with a 10.32 source (an asymmetric path the router drops). It matches only a packet whose source is already one of those
+#     addresses when it is routed (a socket bound to one, or accepted on one: an accepted TCP socket's source is the address the client
+#     connected to). A socket with no source of its own is routed first with none, which no "from" rule matches; the source is then
+#     taken from the route found (the management address for the main default route), so the machine's other traffic is not moved by
+#     it. A container's packets are routed with the container's own source (172.30.x), which Docker's NAT changes only after routing,
+#     in POSTROUTING, so neither a container's outbound traffic nor its replies are caught by it (replies to a connection that arrived
+#     on VLAN 32 go by the mark, 1032). In agent 0.4.44 and before the rule was "from <its own address>" alone; that rule is stale
+#     (drift), and an apply adds the network's rule and then removes it;
 #   * table 132 holds "default via <gateway>" and the network's own route from its address, so the network's other hosts are reached
 #     directly, not through the router, and "throw <PLATFORM_DOCKER_NET>" (the platform's Docker's networks): a packet to a container
-#     keeps the source 10.32.0.x when the machine sends it to its own address and Docker's OUTPUT chain DNATs it to the container
-#     (`curl 10.32.0.12:8080` on the machine), or when docker-proxy answers a container that connected to that address; rule 1033 would
+#     keeps the source 10.32.0.x when the machine sends it to one of its addresses and Docker's OUTPUT chain DNATs it to the container
+#     (`curl 10.32.0.20:8080` on the machine), or when docker-proxy answers a container that connected to that address; rule 1033 would
 #     send it to the router, which has no route to Docker's networks. The throw ends the lookup in table 132 for those addresses, so the
 #     rules after it are tried and the main table, which has Docker's connected routes, routes it (a route, not a rule: written,
-#     checked and taken away with the table's other routes, and never one of the rules its pruning looks at);
+#     checked and taken away with the table's other routes, and never one of the rules its pruning looks at). A packet to its own
+#     network stays on the link by the network's route in table 132, and one to an address of the machine itself never reaches 1033
+#     (the local table, rule 0, comes first);
 #   * rp_filter=2 on its interface, as on the tenant VLAN;
 #   * no pod rules: pods reach the platform services network only through the router (their traffic goes by the tenant VLAN, 1045);
 #   * its own rollback unit (nuit-cloud-platform-vlan-rollback) and state directory ($ADDR_DIR/platform-vlan);
-#   * pruning of its own rules only: a rule to table 132 other than its two (an address it had before) is stale. The tenant VLAN's
-#     pruning only ever looks at rules from ocisaas0 to the main table and the old 0x31 mark, so neither removes the other's rules.
+#   * pruning of its own rules only: a rule to table 132 other than its two (the old "from <its address>" rule, or a network it had
+#     before) is stale. The tenant VLAN's pruning only ever looks at rules from ocisaas0 to the main table and the old 0x31 mark, so
+#     neither removes the other's rules.
 # The tenant-address task's `post-up ip addr add` lines in its file are kept, as in the tenant VLAN's file.
 PSN_TABLE="${PSN_TABLE:-132}"
 PSN_MARK="${PSN_MARK:-0x20}"
@@ -1211,7 +1226,7 @@ VLAN_OLD_MGMT_MARK=0x31
 # the pods' own address range (Nuit Container Service), shared with the firewall (FW_POD_RANGE)
 POD_RANGE="10.89.0.0/16"
 # the items, in the order they are added: p1 pv p2 (the policy rules). The platform services network's are pm ps (its mark's rule, its
-# source rule; see vlan_ctx).
+# source rule from its whole network; see vlan_ctx).
 VLAN_ROUTE_ITEMS="p1 pv p2"
 # the tenant VLAN's network (NCS_VLAN_ADDRESS/NCS_VLAN_PREFIX, checked by vlan_inputs_ok before any rule is made)
 vlan_pod_net() { vlan_net_cidr "$V_ADDRESS" "$V_PREFIX"; }
@@ -1221,7 +1236,7 @@ vlan_rule_sel() { # vlan_rule_sel <p1|pv|p2|pm|ps> -> the policy rule's selector
     pv) echo "to $(vlan_pod_net) iif $VLAN_POD_IF lookup main" ;;
     p2) echo "iif $VLAN_POD_IF lookup $V_TABLE" ;;
     pm) echo "fwmark $V_MARK lookup $V_TABLE" ;;
-    ps) echo "from $V_ADDRESS lookup $V_TABLE" ;;
+    ps) echo "from $(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") lookup $V_TABLE" ;;
   esac
 }
 vlan_rule_prio() { case "$1" in p1) echo 1040 ;; pv) echo 1041 ;; p2) echo 1045 ;; pm) echo 1032 ;; ps) echo 1033 ;; esac; }
@@ -1231,7 +1246,7 @@ vlan_rule_re() { # vlan_rule_re <p1|pv|p2|pm|ps> -> a grep -Ew pattern for the r
     pv) echo "to $(vlan_re "$(vlan_pod_net)") iif $VLAN_POD_IF ([[]detached[]] )?lookup main" ;;
     p2) echo "iif $VLAN_POD_IF ([[]detached[]] )?lookup $V_TABLE" ;;
     pm) echo "from all fwmark $V_MARK lookup $V_TABLE" ;;
-    ps) echo "from $(vlan_re "$V_ADDRESS") lookup $V_TABLE" ;;
+    ps) echo "from $(vlan_re "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")") lookup $V_TABLE" ;;
   esac
 }
 # vlan_pod_stale -> each stale policy rule in place, as "<selector> priority <n>" (what "ip rule del" and "ip rule add" take): any rule
@@ -1253,8 +1268,8 @@ vlan_pod_stale() { # vlan_pod_stale [shown]
       sub(/^from all /, "", out); print out " priority " pr }'
 }
 # psn_stale [shown] -> each stale rule of the platform services network in place, as vlan_pod_stale gives them: any rule to its own table
-# other than exactly its mark's rule and its source rule (a source rule for an address it had before). Rules to any other table, the
-# tenant VLAN's among them, are never given.
+# other than exactly its mark's rule and its source rule (the old source rule from its own address alone, from agent 0.4.44 and before,
+# or one from a network it had before). Rules to any other table, the tenant VLAN's among them, are never given.
 psn_stale() { # psn_stale [shown]
   ip -4 rule show 2>/dev/null | awk -v shown="${1:-}" -v t="$V_TABLE" -v k1="from all $(vlan_rule_sel pm)" -v k2="$(vlan_rule_sel ps)" '
     $1 ~ /^[0-9]+:$/ {
@@ -1438,7 +1453,7 @@ vlan_reverse() { awk '{l[NR] = $0} END {for (i = NR; i > 0; i--) print l[i]}'; }
 # vlan_table_routes <interface> -> the routes the VLAN's own table holds (without "table"): its default by the gateway, and on the
 # platform services network also the network's own route from its address (it has a source rule, so the network's other hosts are
 # reached directly rather than through the router) and the throw of the platform's Docker's networks (so what the machine sends to a
-# container from its own address is routed by the main table, not by rule 1033 to the router)
+# container from one of its addresses on the network is routed by the main table, not by rule 1033 to the router)
 vlan_table_routes() {
   echo "default via ${V_GATEWAY} dev $1"
   [ "$V_KIND" != platform ] || { echo "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") dev $1 src ${V_ADDRESS}"; echo "throw $PLATFORM_DOCKER_NET"; }
@@ -1543,7 +1558,7 @@ vlan_ok() {
   done
   if [ "$V_KIND" = platform ]; then
     # its own table (the throw of the platform's Docker's networks in the file too, so it comes back at boot), its marks in place, and no
-    # stale rule to its table (a source rule for an address it had before)
+    # stale rule to its table (the old source rule from its own address alone, or one from a network it had before)
     vlan_table_ok "$_vif" || return 1
     grep -v '^[[:space:]]*#' "$_file" | grep -Fq -- "ip route replace throw $PLATFORM_DOCKER_NET table $V_TABLE" || return 1
     iptables -t mangle -C PREROUTING $(vlan_mark_rule new "$_vif") 2>/dev/null && iptables -t mangle -C PREROUTING $(vlan_mark_rule restore "$_vif") 2>/dev/null || return 1
@@ -1732,7 +1747,7 @@ ROLLBACK
   # anything still missing is added now (a rule by its selector, so one there already, whatever its priority, is not doubled)
   if ! vlan_route_ensure "$d/added.rules"; then
     sh "$d/rollback.sh"
-    if [ "$V_KIND" = platform ]; then echo "  could not add the rules to table $V_TABLE (mark $V_MARK, from $V_ADDRESS), so the machine was put back" >&2
+    if [ "$V_KIND" = platform ]; then echo "  could not add the rules to table $V_TABLE (mark $V_MARK, from $(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")), so the machine was put back" >&2
     else echo "  could not add the pod routing rules (iif $VLAN_POD_IF), so the machine was put back" >&2; fi
     return 1
   fi
@@ -1781,7 +1796,12 @@ ROLLBACK
   systemctl stop "$V_UNIT.timer" >/dev/null 2>&1 || true
   rm -f "$d/armed"
   if [ "$live" = 1 ]; then
-    echo "  $vif was up already and was left up; added as it runs: $(wc -l <"$d/added.rules" | tr -d ' ') $( [ "$V_KIND" = platform ] && echo "routing" || echo "pod routing") item(s) (stale rules removed: $(wc -l <"$d/removed.rules" | tr -d ' ') policy, $(wc -l <"$d/removed.mangle" | tr -d ' ') mangle), $(wc -l <"$d/added.addrs" | tr -d ' ') address(es) with /$pfx; moved to /$pfx: $(wc -l <"$d/reprefix" | tr -d ' '); removed: $( [ -s "$d/stale" ] && tr '\n' ' ' <"$d/stale" | sed 's/ $//' || echo nothing)"
+    # what this run changed as it ran, each kind of item counted on its own: the policy rules it added and removed, the VLAN's own
+    # table (its routes written again when one was missing or different; 10 Dec 2026 a run that put table 132's throw back said
+    # "0 routing item(s)"), the platform services network's mark rules, the addresses
+    if [ -f "$d/table.added" ]; then _tbl="table $V_TABLE's routes written ($(wc -l <"$d/table.routes" | tr -d ' '))"; else _tbl="table $V_TABLE's routes unchanged"; fi
+    _mk=""; [ "$V_KIND" != platform ] || _mk=", $(wc -l <"$d/added.mangle" | tr -d ' ') mark rule(s) added"
+    echo "  $vif was up already and was left up; changed as it runs: $(wc -l <"$d/added.rules" | tr -d ' ') $( [ "$V_KIND" = platform ] && echo "routing" || echo "pod routing") rule(s) added (stale rules removed: $(wc -l <"$d/removed.rules" | tr -d ' ') policy, $(wc -l <"$d/removed.mangle" | tr -d ' ') mangle), $_tbl$_mk, $(wc -l <"$d/added.addrs" | tr -d ' ') address(es) with /$pfx; moved to /$pfx: $(wc -l <"$d/reprefix" | tr -d ' '); removed: $( [ -s "$d/stale" ] && tr '\n' ' ' <"$d/stale" | sed 's/ $//' || echo nothing)"
   fi
   if ping -c 2 -W 2 -I "$vif" "$V_GATEWAY" >/dev/null 2>&1; then
     echo "  $vif carries $V_ADDRESS/$pfx$V_CARRIES; the VLAN gateway $V_GATEWAY answers"
