@@ -1,6 +1,10 @@
 // Package cpresolver looks names up through the control plane resolver (nuit-cloud/nuit-cloud#259, #260): the control plane's own DNS server,
 // which the platform names to the agent by its addresses. The agent is a control plane service on the machine, so the platform's name is looked up
 // there and never through the machine's own resolvers (/etc/resolv.conf stays the platform resolvers, for everything else on the machine).
+//
+// The control plane resolver is always asked over TCP, never UDP: it runs in Docker Desktop on the control plane Mac, which hands published UDP
+// to the container with a public source address, so its private-only access list refuses UDP from the machines; TCP keeps the machine's own
+// address (nuit-cloud/nuit-cloud#259).
 package cpresolver
 
 import (
@@ -50,9 +54,10 @@ func Keep(list []string, valid func(string) bool) []string {
 // ErrNoServers is returned by Lookup when it is given no resolver to ask.
 var ErrNoServers = errors.New("no control plane resolver is known")
 
-// Lookup asks each server in turn (a.b.c.d:port) for host's addresses and returns the first non-empty answer, IPv4 addresses first. Only the
-// given servers are asked: the machine's /etc/resolv.conf servers and search domains are not used (the name is asked as an absolute name). A
-// server that fails, times out (PerServer) or knows no address for the name is passed over for the next. An IP address is returned as it is.
+// Lookup asks each server in turn (a.b.c.d:port, over TCP) for host's addresses and returns the first non-empty answer, IPv4 addresses first.
+// Only the given servers are asked: the machine's /etc/resolv.conf servers and search domains are not used (the name is asked as an absolute
+// name). A server that fails, times out (PerServer) or knows no address for the name is passed over for the next. An IP address is returned as
+// it is.
 func Lookup(ctx context.Context, servers []string, host string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
@@ -87,10 +92,12 @@ func lookupOne(ctx context.Context, server, name string) ([]net.IP, error) {
 	r := &net.Resolver{
 		PreferGo:     true,
 		StrictErrors: true,
-		// Every question goes to this server, whatever server the resolver would have picked from the machine's configuration.
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		// Every question goes to this server, whatever server the resolver would have picked from the machine's configuration, and over TCP
+		// whatever network the resolver asks for (it tries udp first): a Conn that is not a PacketConn is spoken to with TCP's length-prefixed
+		// framing (RFC 7766; net.Resolver.Dial's documentation and Resolver.exchange in Go's net/dnsclient_unix.go).
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: PerServer}
-			return d.DialContext(ctx, network, server)
+			return d.DialContext(ctx, "tcp", server)
 		},
 	}
 	addrs, err := r.LookupIPAddr(ctx, name)

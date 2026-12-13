@@ -48,6 +48,24 @@ func TestLookupAsksOnlyTheGivenServers(t *testing.T) {
 	}
 }
 
+// The control plane resolver refuses UDP from the machines (Docker Desktop gives it a public source address), so it is asked over TCP only.
+func TestLookupAsksOverTCPAndNeverUDP(t *testing.T) {
+	dns := fakedns.StartRefusingUDP(t, map[string]string{"agent.ops.example": "10.32.0.254"})
+	ips, err := Lookup(context.Background(), []string{dns.Addr}, "agent.ops.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ips) != 1 || ips[0].String() != "10.32.0.254" {
+		t.Errorf("got %v", ips)
+	}
+	if dns.TCPQuestions.Load() == 0 {
+		t.Error("the fake resolver was never asked over TCP")
+	}
+	if n := dns.UDPQuestions.Load(); n != 0 {
+		t.Errorf("asked %d questions over UDP", n)
+	}
+}
+
 func TestLookupGoesOnToTheNextServerWhenOneIsSilentOrDoesNotKnowTheName(t *testing.T) {
 	old := PerServer
 	PerServer = 300 * time.Millisecond
