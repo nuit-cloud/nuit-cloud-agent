@@ -1178,8 +1178,9 @@ VLAN_MARK="${VLAN_MARK:-0x5}"
 # The tenant-address task's `post-up ip addr add` lines in its file are kept, as in the tenant VLAN's file.
 PSN_TABLE="${PSN_TABLE:-132}"
 PSN_MARK="${PSN_MARK:-0x20}"
-# The platform's Docker's own networks, defined here once for both features that need them: ncs_platform_docker puts its default bridge
-# (PSD_BIP) and its address pools (PSD_POOL) inside it, and ncs_platform_vlan throws it in table 132 (see above).
+# The platform's Docker's own networks, defined here once for the features that need them: ncs_platform_docker puts its default bridge
+# (PSD_BIP) and its address pools (PSD_POOL) inside it, ncs_platform_vlan throws it in table 132 (see above), and ncs_vlan's pod rule 1042
+# lets pods reach it by Docker's bridges where the machine has them (see the pod routing below).
 PLATFORM_DOCKER_NET=172.30.0.0/16
 
 # vlan_ctx tenant|platform: which VLAN the helpers below work on (V_*), from the variables the agent passes for it
@@ -1202,14 +1203,29 @@ vlan_ctx() {
 #   1040  to 10.89.0.0/16 iif ocisaas0 lookup main: pods reach their own range (the bridge) directly.
 #   1041  to <the tenant VLAN's network> iif ocisaas0 lookup main: pods reach the tenant VLAN directly (its connected route). The
 #         network is the one of NCS_VLAN_ADDRESS/NCS_VLAN_PREFIX, so it follows a renumbering (/24 to /16).
+#   1042  to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0: pods reach a container on this machine's platform Docker
+#         (PLATFORM_DOCKER_NET) by Docker's bridge, when the machine has one. A pod that sends to a service address this machine
+#         carries (a platform resolver on 10.32.0.21:53, published by the platform's Docker) is DNAT'd by Docker's nat PREROUTING
+#         (`-m addrtype --dst-type LOCAL -j DOCKER`) to the container's 172.30 address before it is routed; without this rule 1045
+#         sent it by the tenant VLAN's gateway to the router, which has no route to 172.30, and it was lost. The main table is used
+#         only for a route more specific than its default (suppress_prefixlength 0), that is a Docker bridge's connected route: on a
+#         machine with no such bridge (every pool node without the platform's Docker), or for a 172.30 network no bridge has, the
+#         lookup goes on to 1045 as before and nothing leaves by the management VLAN. (A throw of 172.30.0.0/16 in table 105 would
+#         have fallen through to the main table's default route there.) The container's reply comes in on Docker's bridge, not on
+#         ocisaas0, so it is routed by the main table's 10.89.0.0/16 route to ocisaas0, and Docker's NAT then gives it the service
+#         address as its source. Forwarding ocisaas0 to a Docker bridge is accepted by the runtime's DOCKER-USER rule
+#         (`-i ocisaas0 -j ACCEPT`, oci-saas firewall.sh) and by ncs_firewall's bridge-to-bridge accept. Note that this also lets a pod
+#         on this machine reach a platform container's own 172.30 address on any port, not only its published ones (nothing filters
+#         ocisaas0 to a Docker bridge); limiting it to DNAT'd connections is a forward-chain rule for the firewall policy set.
 #   1045  iif ocisaas0 lookup 105: everything else from pods goes by the tenant VLAN gateway, never out of the management interface.
 #         A connection that arrived on the tenant VLAN carries 0x5 and goes there too (1045, and 1050 for traffic that is not from a
 #         pod), as before.
-# Pods reach only their own range and the tenant VLAN directly. Before 22 Nov 2026 rule 1040 was "iif ocisaas0 lookup main
+# Pods reach only their own range, the tenant VLAN and this machine's own platform Docker directly. Before 22 Nov 2026 rule 1040 was "iif ocisaas0 lookup main
 # suppress_prefixlength 0", which gave pods every specific route in the main table, the management VLAN's connected route among them:
 # a tenant pod reached other machines' management addresses directly, masqueraded as this machine's own (nuit-cloud/nuit-cloud#197).
 # Any other "iif ocisaas0 ... lookup main" rule (that one, or a tenant VLAN network this machine no longer has) is stale: the check
-# reports it as drift and an apply removes it, after the rules above are in place, and its rollback puts it back.
+# reports it as drift and an apply removes it, after the rules above are in place, and its rollback puts it back. A machine set up by
+# agent 0.4.44 or before has no 1042: that is drift too, and an apply adds it as it runs (and in the file), and its rollback takes it away.
 # A rule on an interface that does not exist yet is accepted by the kernel (shown as "[detached]") and takes effect when the bridge
 # appears, so the order the VLAN and the runtime are installed in does not matter, and on a machine without the runtime the rules
 # match nothing. Rules are found by what they select, whatever their priority.
@@ -1225,44 +1241,46 @@ VLAN_POD_IF=ocisaas0
 VLAN_OLD_MGMT_MARK=0x31
 # the pods' own address range (Nuit Container Service), shared with the firewall (FW_POD_RANGE)
 POD_RANGE="10.89.0.0/16"
-# the items, in the order they are added: p1 pv p2 (the policy rules). The platform services network's are pm ps (its mark's rule, its
+# the items, in the order they are added: p1 pv pd p2 (the policy rules). The platform services network's are pm ps (its mark's rule, its
 # source rule from its whole network; see vlan_ctx).
-VLAN_ROUTE_ITEMS="p1 pv p2"
+VLAN_ROUTE_ITEMS="p1 pv pd p2"
 # the tenant VLAN's network (NCS_VLAN_ADDRESS/NCS_VLAN_PREFIX, checked by vlan_inputs_ok before any rule is made)
 vlan_pod_net() { vlan_net_cidr "$V_ADDRESS" "$V_PREFIX"; }
-vlan_rule_sel() { # vlan_rule_sel <p1|pv|p2|pm|ps> -> the policy rule's selector (in the order "ip rule show" prints it)
+vlan_rule_sel() { # vlan_rule_sel <p1|pv|pd|p2|pm|ps> -> the policy rule's selector (in the order "ip rule show" prints it)
   case "$1" in
     p1) echo "to $POD_RANGE iif $VLAN_POD_IF lookup main" ;;
     pv) echo "to $(vlan_pod_net) iif $VLAN_POD_IF lookup main" ;;
+    pd) echo "to $PLATFORM_DOCKER_NET iif $VLAN_POD_IF lookup main suppress_prefixlength 0" ;;
     p2) echo "iif $VLAN_POD_IF lookup $V_TABLE" ;;
     pm) echo "fwmark $V_MARK lookup $V_TABLE" ;;
     ps) echo "from $(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX") lookup $V_TABLE" ;;
   esac
 }
-vlan_rule_prio() { case "$1" in p1) echo 1040 ;; pv) echo 1041 ;; p2) echo 1045 ;; pm) echo 1032 ;; ps) echo 1033 ;; esac; }
-vlan_rule_re() { # vlan_rule_re <p1|pv|p2|pm|ps> -> a grep -Ew pattern for the rule in "ip -4 rule show" (attached or not)
+vlan_rule_prio() { case "$1" in p1) echo 1040 ;; pv) echo 1041 ;; pd) echo 1042 ;; p2) echo 1045 ;; pm) echo 1032 ;; ps) echo 1033 ;; esac; }
+vlan_rule_re() { # vlan_rule_re <p1|pv|pd|p2|pm|ps> -> a grep -Ew pattern for the rule in "ip -4 rule show" (attached or not)
   case "$1" in
     p1) echo "to $(vlan_re "$POD_RANGE") iif $VLAN_POD_IF ([[]detached[]] )?lookup main" ;;
     pv) echo "to $(vlan_re "$(vlan_pod_net)") iif $VLAN_POD_IF ([[]detached[]] )?lookup main" ;;
+    pd) echo "to $(vlan_re "$PLATFORM_DOCKER_NET") iif $VLAN_POD_IF ([[]detached[]] )?lookup main suppress_prefixlength 0" ;;
     p2) echo "iif $VLAN_POD_IF ([[]detached[]] )?lookup $V_TABLE" ;;
     pm) echo "from all fwmark $V_MARK lookup $V_TABLE" ;;
     ps) echo "from $(vlan_re "$(vlan_net_cidr "$V_ADDRESS" "$V_PREFIX")") lookup $V_TABLE" ;;
   esac
 }
 # vlan_pod_stale -> each stale policy rule in place, as "<selector> priority <n>" (what "ip rule del" and "ip rule add" take): any rule
-# from ocisaas0 to the main table other than exactly p1 and pv (the old "suppress_prefixlength 0" one, a tenant VLAN network the machine
+# from ocisaas0 to the main table other than exactly p1, pv and pd (the old "suppress_prefixlength 0" one, a tenant VLAN network the machine
 # had before a renumbering), and the old management reply rule "fwmark 0x31 lookup main" (#205). Only plain words are given back: such
 # a rule with anything else in it is given as "?", which the check counts as drift and an apply refuses to touch (it fails, and is
 # put back). With "shown", each is given as "ip -4 rule show" prints it, without its priority (as the snapshot holds it: what the
 # change means to take away is not counted as lost).
 vlan_pod_stale() { # vlan_pod_stale [shown]
   ip -4 rule show 2>/dev/null | awk -v shown="${1:-}" -v i="$VLAN_POD_IF" -v k1="from all to $POD_RANGE iif $VLAN_POD_IF lookup main" \
-    -v k2="from all to $(vlan_pod_net) iif $VLAN_POD_IF lookup main" -v km="from all fwmark $VLAN_OLD_MGMT_MARK lookup main" '
+    -v k2="from all to $(vlan_pod_net) iif $VLAN_POD_IF lookup main" -v k3="from all $(vlan_rule_sel pd)" -v km="from all fwmark $VLAN_OLD_MGMT_MARK lookup main" '
     $1 ~ /^[0-9]+:$/ {
       pr = substr($1, 1, length($1) - 1); out = ""; iif = ""; tb = ""; odd = 0; raw = $0; sub(/^[0-9]+:[ \t]*/, "", raw)
       for (j = 2; j <= NF; j++) { if ($j == "[detached]") continue; if ($j !~ /^[A-Za-z0-9._\/:-]+$/) odd = 1
         if ($j == "iif") iif = $(j + 1); if ($j == "lookup") tb = $(j + 1); out = out (out == "" ? "" : " ") $j }
-      if (out != km && (iif != i || tb != "main" || out == k1 || out == k2)) next
+      if (out != km && (iif != i || tb != "main" || out == k1 || out == k2 || out == k3)) next
       if (shown != "") { print raw; next }
       if (odd) { print "?"; next }
       sub(/^from all /, "", out); print out " priority " pr }'
@@ -1567,7 +1585,7 @@ vlan_ok() {
   fi
   # no stale pod rule in place (the old "suppress_prefixlength 0" one, an old tenant VLAN network), and none in the file for boot
   [ -z "$(vlan_pod_stale)" ] || return 1
-  ! grep -v '^[[:space:]]*#' "$_file" | grep -E "ip rule add .*iif $VLAN_POD_IF .*lookup main" | grep -vFq -e "ip rule add $(vlan_rule_sel p1) " -e "ip rule add $(vlan_rule_sel pv) " || return 1
+  ! grep -v '^[[:space:]]*#' "$_file" | grep -E "ip rule add .*iif $VLAN_POD_IF .*lookup main" | grep -vFq -e "ip rule add $(vlan_rule_sel p1) " -e "ip rule add $(vlan_rule_sel pv) " -e "ip rule add $(vlan_rule_sel pd) " || return 1
   # nothing with the old management mark (#205): no rule in place, in the mangle table or the policy rules, and nothing in the file
   [ -z "$(vlan_mangle_stale)" ] || return 1
   ! grep -v '^[[:space:]]*#' "$_file" | grep -Eq -- "(fwmark|--set-mark|--set-xmark|--mark) $VLAN_OLD_MGMT_MARK([/[:space:]]|\$)" || return 1

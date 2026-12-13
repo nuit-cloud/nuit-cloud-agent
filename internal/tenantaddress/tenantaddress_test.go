@@ -31,8 +31,10 @@ iface enp0s31f6.5 inet static
     post-up ip rule show | grep -q "fwmark 0x5 lookup 105" || ip rule add fwmark 0x5 lookup 105 priority 1050
     post-up ip -4 rule show | grep -Ewq 'to 10\.89\.0\.0/16 iif ocisaas0 ([[]detached[]] )?lookup main' || ip rule add to 10.89.0.0/16 iif ocisaas0 lookup main priority 1040
     post-up ip -4 rule show | grep -Ewq 'to 10\.20\.0\.0/24 iif ocisaas0 ([[]detached[]] )?lookup main' || ip rule add to 10.20.0.0/24 iif ocisaas0 lookup main priority 1041
+    post-up ip -4 rule show | grep -Ewq 'to 172\.30\.0\.0/16 iif ocisaas0 ([[]detached[]] )?lookup main suppress_prefixlength 0' || ip rule add to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 priority 1042
     post-up ip -4 rule show | grep -Ewq 'iif ocisaas0 ([[]detached[]] )?lookup 105' || ip rule add iif ocisaas0 lookup 105 priority 1045
     pre-down ip rule del iif ocisaas0 lookup 105 2>/dev/null || true
+    pre-down ip rule del to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 2>/dev/null || true
     pre-down ip rule del to 10.20.0.0/24 iif ocisaas0 lookup main 2>/dev/null || true
     pre-down ip rule del to 10.89.0.0/16 iif ocisaas0 lookup main 2>/dev/null || true
     pre-down ip rule del fwmark 0x5 lookup 105 2>/dev/null || true

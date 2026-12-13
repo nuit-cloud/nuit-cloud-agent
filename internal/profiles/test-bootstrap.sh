@@ -511,11 +511,14 @@ pod_rules() { grep -c 'iif ocisaas0' "$STATE/ip-rules" || true; }
 pod_persist() {
   printf '    post-up ip rule add to 10.89.0.0/16 iif ocisaas0 lookup main priority 1040 2>/dev/null || true\n'
   printf '    post-up ip rule add to 10.20.0.0/24 iif ocisaas0 lookup main priority 1041 2>/dev/null || true\n'
+  printf '    post-up ip rule add to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 priority 1042 2>/dev/null || true\n'
   printf '    post-up ip rule add iif ocisaas0 lookup 105 priority 1045 2>/dev/null || true\n'
 }
 pod_live() {
-  printf '1040:\tfrom all to 10.89.0.0/16 iif ocisaas0 [detached] lookup main\n1041:\tfrom all to 10.20.0.0/24 iif ocisaas0 [detached] lookup main\n1045:\tfrom all iif ocisaas0 [detached] lookup 105\n' >>"$STATE/ip-rules"
+  printf '1040:\tfrom all to 10.89.0.0/16 iif ocisaas0 [detached] lookup main\n1041:\tfrom all to 10.20.0.0/24 iif ocisaas0 [detached] lookup main\n1042:\tfrom all to 172.30.0.0/16 iif ocisaas0 [detached] lookup main suppress_prefixlength 0\n1045:\tfrom all iif ocisaas0 [detached] lookup 105\n' >>"$STATE/ip-rules"
 }
+# rule_set_of <file>: its policy rules without their priorities, sorted (an order-free comparison)
+rule_set_of() { sed 's/^[0-9]*:[[:space:]]*//' "$1" | sort; }
 # route_of <interface a connection arrived on | pod> [destination] [bridge]: the routing table a packet coming from a pod on ocisaas0
 # (or from a container on the bridge given, such as docker0) is routed by: a reply to a connection that arrived on that interface (after
 # DNAT to the pod or container), or, for "pod", traffic the pod started. With no destination it goes to an address outside every
@@ -527,7 +530,8 @@ pod_live() {
 # A small model of the kernel over the stubs' state: the connection's CONNMARK (set-mark rules, on its first packet), the packet mark
 # (restore-mark rules, on the packet from the bridge), then the policy rules by priority (local and default never hold such an address;
 # a "to" rule matches only a destination inside its network; the main table with suppress_prefixlength 0 is passed over for an address
-# outside every connected network, and used for one inside; a "from <address>" rule matches only a local packet from that address, and
+# outside every route of the main table other than its default ($STATE/ip-routes: the connected networks, and a Docker bridge's route
+# when a test adds one), and used for one inside; a "from <address>" rule matches only a local packet from that address, and
 # a "from <network>" rule (the platform services network's 1033, "from 10.32.0.0/24") one from any address inside that network: a
 # packet from a pod or container still has its own source when it is routed, and the reply's source becomes the published address only
 # after routing, in POSTROUTING; a table of its own, $STATE/ip-t<table>, with a "throw <network>" route for the destination ends the
@@ -538,6 +542,9 @@ route_of() {
     function inside(a, net,  b) { b = 2 ^ (32 - substr(net, index(net, "/") + 1)); return int(num(a) / b) == int(num(substr(net, 1, index(net, "/") - 1)) / b) }
     FILENAME == ipt { T[++nt] = $0; next }
     { l = $0; sub(/ \[detached\]/, "", l); pr = substr(l, 1, index(l, ":") - 1) + 0; R[pr] = substr(l, index(l, ":") + 1); P[++np] = pr }
+    function specific(  f, line, x, y) { f = st "/ip-routes"; x = 0
+      while ((getline line < f) > 0) { split(line, y, " "); if (y[1] != "default" && index(y[1], "/") && dst != "" && inside(dst, y[1])) x = 1 }
+      close(f); return x }
     function thrown(tb,  f, line, x, y) { f = st "/ip-t" tb; x = 0
       while ((getline line < f) > 0) { split(line, y, " "); if (y[1] == "throw" && dst != "" && inside(dst, y[2])) x = 1 }
       close(f); return x }
@@ -557,7 +564,7 @@ route_of() {
         if (fr != "" && (src == "" || (index(fr, "/") ? !inside(src, fr) : fr != src))) continue
         if (fm != "" && fm != fw) continue
         if (to != "" && (dst == "" || !inside(dst, to))) continue
-        if (tb == "local" || tb == "default" || (tb == "main" && sup && dst == "")) continue
+        if (tb == "local" || tb == "default" || (tb == "main" && sup && !specific())) continue
         if (tb ~ /^[0-9]+$/ && thrown(tb)) continue
         print tb; exit }
       print "main"
@@ -798,21 +805,37 @@ grep -qxF "    post-up ip -4 rule show | grep -Ewq 'to 10\.89\.0\.0/16 iif ocisa
   && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'to 10\.20\.0\.0/24 iif ocisaas0 ([[]detached[]] )?lookup main' || ip rule add to 10.20.0.0/24 iif ocisaas0 lookup main priority 1041" "$f" \
   && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'iif ocisaas0 ([[]detached[]] )?lookup 105' || ip rule add iif ocisaas0 lookup 105 priority 1045" "$f" \
   && grep -qx '    pre-down ip rule del iif ocisaas0 lookup 105 2>/dev/null || true' "$f" && grep -qx '    pre-down ip rule del to 10.89.0.0/16 iif ocisaas0 lookup main 2>/dev/null || true' "$f" \
-  && grep -qx '    pre-down ip rule del to 10.20.0.0/24 iif ocisaas0 lookup main 2>/dev/null || true' "$f" && ! grep -q suppress_prefixlength "$f" \
+  && grep -qx '    pre-down ip rule del to 10.20.0.0/24 iif ocisaas0 lookup main 2>/dev/null || true' "$f" && ! grep -q 'add iif ocisaas0 .*suppress_prefixlength' "$f" \
+  && grep -qxF "    post-up ip -4 rule show | grep -Ewq 'to 172\.30\.0\.0/16 iif ocisaas0 ([[]detached[]] )?lookup main suppress_prefixlength 0' || ip rule add to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 priority 1042" "$f" \
+  && grep -qx '    pre-down ip rule del to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 2>/dev/null || true' "$f" \
   && grep -qxF "    post-up iptables -t mangle -C PREROUTING -i eth0.5 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x5 2>/dev/null || iptables -t mangle -A PREROUTING -i eth0.5 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x5" "$f" \
   && grep -qxF "    post-up iptables -t mangle -C PREROUTING ! -i eth0.5 -m connmark --mark 0x5 -j CONNMARK --restore-mark 2>/dev/null || iptables -t mangle -A PREROUTING ! -i eth0.5 -m connmark --mark 0x5 -j CONNMARK --restore-mark" "$f" \
   && grep -qxF '    post-up ip rule show | grep -q "fwmark 0x5 lookup 105" || ip rule add fwmark 0x5 lookup 105 priority 1050' "$f" \
   && ! grep -q '0x31\|1030' "$f" \
   && grep -qxF "$(printf '1040:\tfrom all to 10.89.0.0/16 iif ocisaas0 [detached] lookup main')" "$STATE/ip-rules" \
-  && grep -qxF "$(printf '1041:\tfrom all to 10.20.0.0/24 iif ocisaas0 [detached] lookup main')" "$STATE/ip-rules" && ! grep -q suppress_prefixlength "$STATE/ip-rules" && grep -qxF "$(printf '1045:\tfrom all iif ocisaas0 [detached] lookup 105')" "$STATE/ip-rules" \
-  && [ "$(routing_items)" = 3 ] && [ "$(mgmt_items)" = 0 ] && ! grep -q '^1030:' "$STATE/ip-rules" \
+  && grep -qxF "$(printf '1041:\tfrom all to 10.20.0.0/24 iif ocisaas0 [detached] lookup main')" "$STATE/ip-rules" && ! grep -q 'all iif ocisaas0 .*suppress_prefixlength' "$STATE/ip-rules" && grep -qxF "$(printf '1045:\tfrom all iif ocisaas0 [detached] lookup 105')" "$STATE/ip-rules" \
+  && grep -qxF "$(printf '1042:\tfrom all to 172.30.0.0/16 iif ocisaas0 [detached] lookup main suppress_prefixlength 0')" "$STATE/ip-rules" \
+  && [ "$(routing_items)" = 4 ] && [ "$(mgmt_items)" = 0 ] && ! grep -q '^1030:' "$STATE/ip-rules" \
   && [ "$(cat "$STATE/iptables")" = "$(printf '%s\n' '-i eth0.5 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x5' '! -i eth0.5 -m connmark --mark 0x5 -j CONNMARK --restore-mark')" ] \
-  && ok "ncs_vlan: the pod routing rules (1040 to the pods' range, 1041 to the tenant VLAN, 1045) are in the file and in place, before the bridge exists; nothing with the old management mark 0x31 (no rule 1030, no mangle rule), the 0x5 marks as before" || { cat "$f"; cat "$STATE/ip-rules" "$STATE/iptables"; bad "vlan pod rules"; }
+  && ok "ncs_vlan: the pod routing rules (1040 to the pods' range, 1041 to the tenant VLAN, 1042 to the platform's Docker where a bridge has it, 1045) are in the file and in place, before the bridge exists; nothing with the old management mark 0x31 (no rule 1030, no mangle rule), the 0x5 marks as before" || { cat "$f"; cat "$STATE/ip-rules" "$STATE/iptables"; bad "vlan pod rules"; }
 [ "$(route_of eth0.5)" = 105 ] && ok "ncs_vlan: a reply from a pod to a connection that arrived on the tenant VLAN still goes by table 105 (mark 0x5)" || bad "tenant VLAN reply by $(route_of eth0.5)"
 [ "$(route_of pod)" = 105 ] && ok "ncs_vlan: traffic a pod starts goes by table 105, the tenant VLAN gateway" || bad "pod traffic by $(route_of pod)"
 [ "$(route_of pod 10.89.0.9)" = main ] && [ "$(route_of pod 10.20.0.50)" = main ] && ok "ncs_vlan: pods reach their own range and the tenant VLAN directly, by the main table" || bad "pod to its own range by $(route_of pod 10.89.0.9), to the tenant VLAN by $(route_of pod 10.20.0.50)"
 [ "$(route_of pod 10.10.10.11)" = 105 ] && ok "ncs_vlan: a pod never reaches the management network directly (another machine's management address goes by the tenant VLAN gateway)" || bad "a pod reaches the management network by $(route_of pod 10.10.10.11)"
-: >"$CALLS"; vlan_run >"$tmp/out" 2>&1 && vlan_run --check >/dev/null 2>&1 && [ ! -s "$CALLS" ] && [ "$(routing_items)" = 3 ] && ok "ncs_vlan: a second run is a no-op and --check is clean" || { cat "$tmp/out"; cat "$CALLS"; bad "vlan idempotent"; }
+# A pod reaching a platform service on this machine (nuit-cloud/nuit-cloud#251): a pod on ncs-tower-tghf sends to 10.32.0.21:53, a
+# service address of the machine itself that the platform's Docker publishes; Docker's nat PREROUTING DNATs it to the container's 172.30
+# address before routing, so it is routed to 172.30.128.2 from ocisaas0. Rule 1042 sends it by the main table's route of Docker's
+# bridge; with no such route (a pool node without the platform's Docker, or a 172.30 network no bridge has) it goes by 105 as before,
+# never by the main table's default (the management VLAN). The container's reply comes in on Docker's bridge and is routed by main.
+[ "$(route_of pod 172.30.128.2)" = 105 ] && [ "$(route_of pod 172.30.0.2)" = 105 ] \
+  || bad "with no Docker bridge, a pod to 172.30 went by $(route_of pod 172.30.128.2), not 105"
+cp "$STATE/ip-routes" "$tmp/routes.nobridge"; printf '172.30.128.0/17 dev br-plat proto kernel scope link src 172.30.128.1\n' >>"$STATE/ip-routes"
+[ "$(route_of pod 172.30.128.2)" = main ] && [ "$(route_of pod 172.30.0.2)" = 105 ] && [ "$(route_of pod)" = 105 ] && [ "$(route_of pod 10.10.10.11)" = 105 ] \
+  && [ "$(route_of ocisaas0 10.89.0.9 br-plat)" = main ] \
+  && ok "ncs_vlan: a pod reaches a container on this machine's platform Docker (DNAT'd to 172.30.128.2) by Docker's bridge (1042), and the reply comes back by main; a 172.30 network no bridge has, or with no bridge at all, still goes by 105, never by main's default" \
+  || bad "with a Docker bridge, a pod to it by $(route_of pod 172.30.128.2), to a 172.30 network with no bridge by $(route_of pod 172.30.0.2), elsewhere by $(route_of pod), the reply by $(route_of ocisaas0 10.89.0.9 br-plat)"
+cp "$tmp/routes.nobridge" "$STATE/ip-routes"
+: >"$CALLS"; vlan_run >"$tmp/out" 2>&1 && vlan_run --check >/dev/null 2>&1 && [ ! -s "$CALLS" ] && [ "$(routing_items)" = 4 ] && ok "ncs_vlan: a second run is a no-op and --check is clean" || { cat "$tmp/out"; cat "$CALLS"; bad "vlan idempotent"; }
 # a machine in service (#197): the VLAN is up with its tenant addresses, and the file and the kernel lack the routing items (an older agent)
 cp "$f" "$tmp/vlan5.full"; cp "$STATE/ip-rules" "$tmp/rules.full"; cp "$STATE/iptables" "$tmp/ipt.full"
 old_agent() { cp "$tmp/vlan5.full" "$f"; sed -i.bak '/iif ocisaas0/d;/0x31/d' "$f" "$STATE/ip-rules" "$STATE/iptables"; : >"$CALLS"; rm -f "$STATE/curl-fail"; }
@@ -820,11 +843,11 @@ old_agent
 [ "$(route_of pod)" = main ] && [ "$(route_of eth0.5)" = 105 ] || bad "the older agent's routing is not what #197 found"
 vlan_run --check >"$tmp/out" 2>&1 && bad "a VLAN without the pod routing passed the check"
 grep -q 'DRIFT   ncs_vlan' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_vlan: a VLAN without the pod routing (an older agent: pods leave by the management network) is drift, and the check changes nothing" || { cat "$tmp/out"; cat "$CALLS"; bad "vlan check pod rules"; }
-for item in 'lookup 105 priority 1045' 'lookup main priority 1040' 'lookup main priority 1041'; do
+for item in 'lookup 105 priority 1045' 'lookup main priority 1040' 'lookup main priority 1041' 'suppress_prefixlength 0 priority 1042'; do
   cp "$tmp/vlan5.full" "$f"; cp "$tmp/rules.full" "$STATE/ip-rules"; cp "$tmp/ipt.full" "$STATE/iptables"; sed -i.bak "/$item/d" "$f"
   vlan_run --check >/dev/null 2>&1 && bad "the item '$item' missing from the file passed the check"
 done
-for item in 'lookup 105$' 'to 10.89.0.0' 'to 10.20.0.0'; do
+for item in 'lookup 105$' 'to 10.89.0.0' 'to 10.20.0.0' 'to 172.30.0.0'; do
   cp "$tmp/vlan5.full" "$f"; cp "$tmp/rules.full" "$STATE/ip-rules"; cp "$tmp/ipt.full" "$STATE/iptables"; sed -i.bak "/$item/d" "$STATE/ip-rules"
   vlan_run --check >/dev/null 2>&1 && bad "the rule '$item' missing from the kernel passed the check"
 done
@@ -833,15 +856,35 @@ old_agent; before_addrs="$(sort "$STATE/ip-addrs")"
 vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "vlan apply on an up VLAN"; }
 grep -q 'done    ncs_vlan' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip link' "$CALLS" && [ "$(sort "$STATE/ip-addrs")" = "$before_addrs" ] \
   && grep -qx 'ip rule add to 10.89.0.0/16 iif ocisaas0 lookup main priority 1040' "$CALLS" && grep -qx 'ip rule add to 10.20.0.0/24 iif ocisaas0 lookup main priority 1041' "$CALLS" \
-  && grep -qx 'ip rule add iif ocisaas0 lookup 105 priority 1045' "$CALLS" \
+  && grep -qx 'ip rule add iif ocisaas0 lookup 105 priority 1045' "$CALLS" && grep -qx 'ip rule add to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 priority 1042' "$CALLS" \
   && ! grep -q 'iptables' "$CALLS" \
-  && cmp -s "$f" "$tmp/vlan5.full" && grep -q 'systemctl stop nuit-cloud-vlan-rollback.timer' "$CALLS" && grep -q 'eth0.5 was up already and was left up; changed as it runs: 3 pod routing rule(s) added' "$tmp/out" && vlan_run --check >/dev/null 2>&1 \
+  && cmp -s "$f" "$tmp/vlan5.full" && grep -q 'systemctl stop nuit-cloud-vlan-rollback.timer' "$CALLS" && grep -q "eth0.5 was up already and was left up; changed as it runs: 4 pod routing rule(s) added (stale rules removed: 0 policy, 0 mangle), table 105's routes unchanged, 0 address(es)" "$tmp/out" && vlan_run --check >/dev/null 2>&1 \
   && [ "$(route_of eth0.5)" = 105 ] && [ "$(route_of pod)" = 105 ] \
   && ok "ncs_vlan: on a VLAN that is up, the routing items are added as it runs and the file rewritten, with no ifdown or ifup and every address kept" || { cat "$tmp/out"; cat "$CALLS"; diff "$tmp/vlan5.full" "$f"; bad "vlan live pod rules"; }
-: >"$CALLS"; vlan_run >/dev/null 2>&1 && [ ! -s "$CALLS" ] && [ "$(routing_items)" = 3 ] && ok "ncs_vlan: run again, nothing is added twice" || { cat "$CALLS"; cat "$STATE/ip-rules" "$STATE/iptables"; bad "vlan live idempotent"; }
+: >"$CALLS"; vlan_run >/dev/null 2>&1 && [ ! -s "$CALLS" ] && [ "$(routing_items)" = 4 ] && ok "ncs_vlan: run again, nothing is added twice" || { cat "$CALLS"; cat "$STATE/ip-rules" "$STATE/iptables"; bad "vlan live idempotent"; }
+# a machine an agent up to 0.4.44 set up: every pod rule but 1042, in place and in the file. That is drift; the apply adds 1042 alone, as
+# it runs, and rewrites the file; a second apply changes nothing; when the platform cannot be reached afterwards, 1042 goes and the file
+# comes back, the other rules untouched
+no_pd() { cp "$tmp/vlan5.full" "$f"; cp "$tmp/rules.full" "$STATE/ip-rules"; cp "$tmp/ipt.full" "$STATE/iptables"; sed -i.bak '/172\.30\.0\.0\/16 iif ocisaas0/d' "$f" "$STATE/ip-rules"; : >"$CALLS"; rm -f "$STATE/curl-fail"; }
+no_pd; cp "$f" "$tmp/vlan5.nopd"; cp "$STATE/ip-rules" "$tmp/rules.nopd"
+[ "$(routing_items)" = 3 ] && ! grep -q '172.30' "$f" || bad "the fixture without 1042 is not what an agent up to 0.4.44 left"
+vlan_run --check >"$tmp/out" 2>&1 && bad "a tenant VLAN without rule 1042 passed the check"
+grep -q 'DRIFT   ncs_vlan' "$tmp/out" && [ ! -s "$CALLS" ] || { cat "$tmp/out"; cat "$CALLS"; bad "vlan check without 1042"; }
+vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "vlan apply without 1042"; }
+grep -q 'done    ncs_vlan' "$tmp/out" && [ "$(grep 'ip rule\|iptables' "$CALLS")" = 'ip rule add to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 priority 1042' ] \
+  && ! grep -q '^ifup\|^ifdown\|ip link\|ip addr' "$CALLS" && cmp -s "$f" "$tmp/vlan5.full" && [ "$(rule_set_of "$STATE/ip-rules")" = "$(rule_set_of "$tmp/rules.full")" ] \
+  && grep -q "changed as it runs: 1 pod routing rule(s) added (stale rules removed: 0 policy, 0 mangle)" "$tmp/out" && vlan_run --check >/dev/null 2>&1 \
+  && ok "ncs_vlan: without rule 1042 (an agent up to 0.4.44) it is drift; the apply adds 1042 alone as it runs and rewrites the file" || { cat "$tmp/out"; cat "$CALLS"; diff "$tmp/vlan5.full" "$f"; cat "$STATE/ip-rules"; bad "vlan add 1042"; }
+: >"$CALLS"; vlan_run >/dev/null 2>&1 && [ ! -s "$CALLS" ] && vlan_run --check >/dev/null 2>&1 && ok "ncs_vlan: with 1042 added, a second apply changes nothing" || { cat "$CALLS"; bad "vlan 1042 idempotent"; }
+no_pd; touch "$STATE/curl-fail"
+vlan_run >"$tmp/out" 2>&1 && bad "an unproved change adding 1042 was kept"
+grep -q 'FAILED  ncs_vlan' "$tmp/out" && grep -qx 'ip rule del to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 priority 1042' "$CALLS" \
+  && [ "$(rule_set_of "$STATE/ip-rules")" = "$(rule_set_of "$tmp/rules.nopd")" ] && cmp -s "$f" "$tmp/vlan5.nopd" && ! grep -q '^ifup\|^ifdown\|ip link del' "$CALLS" \
+  && ok "ncs_vlan: an unproved change adding 1042 is undone: 1042 goes, the file comes back, the other pod rules stay" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "vlan 1042 rollback"; }
+rm -f "$STATE/curl-fail"
 # the rules there already under other priorities (made by hand) are found by what they select, not added again
-old_agent; printf '900:\tfrom all to 10.89.0.0/16 iif ocisaas0 lookup main\n901:\tfrom all to 10.20.0.0/24 iif ocisaas0 lookup main\n1200:\tfrom all iif ocisaas0 lookup 105\n' >>"$STATE/ip-rules"; cp "$tmp/ipt.full" "$STATE/iptables"
-vlan_run >"$tmp/out" 2>&1 && ! grep -q 'ip rule add\|iptables -t mangle -A' "$CALLS" && [ "$(routing_items)" = 3 ] && grep -q 'changed as it runs: 0 pod routing rule(s) added' "$tmp/out" && vlan_run --check >/dev/null 2>&1 \
+old_agent; printf '900:\tfrom all to 10.89.0.0/16 iif ocisaas0 lookup main\n901:\tfrom all to 10.20.0.0/24 iif ocisaas0 lookup main\n902:\tfrom all to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0\n1200:\tfrom all iif ocisaas0 lookup 105\n' >>"$STATE/ip-rules"; cp "$tmp/ipt.full" "$STATE/iptables"
+vlan_run >"$tmp/out" 2>&1 && ! grep -q 'ip rule add\|iptables -t mangle -A' "$CALLS" && [ "$(routing_items)" = 4 ] && grep -q 'changed as it runs: 0 pod routing rule(s) added' "$tmp/out" && vlan_run --check >/dev/null 2>&1 \
   && ok "ncs_vlan: routing rules there already under other priorities are not doubled" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "vlan pod rules other priorities"; }
 # the change cannot be proved: the items it added go, the file comes back, and the VLAN stays up as it was
 old_agent; cp "$f" "$tmp/vlan5.old"; touch "$STATE/curl-fail"
@@ -858,7 +901,7 @@ vlan_run >/dev/null 2>&1 && bad "an unproved pod routing change was kept"
 OLD_SEL='iif ocisaas0 lookup main suppress_prefixlength 0'
 old_fix() {
   cp "$tmp/vlan5.full" "$f"; cp "$tmp/rules.full" "$STATE/ip-rules"; cp "$tmp/ipt.full" "$STATE/iptables"; rm -f "$STATE/curl-fail"
-  awk -v o="$OLD_SEL" '/to 10\.20\.0\.0\/24 iif ocisaas0/ {next}
+  awk -v o="$OLD_SEL" '/to 10\.20\.0\.0\/24 iif ocisaas0/ {next} /to 172\.30\.0\.0\/16 iif ocisaas0/ {next}
     /post-up .*to 10\.89\.0\.0\/16 iif ocisaas0/ {print "    post-up ip -4 rule show | grep -Ewq '\''iif ocisaas0 ([[]detached[]] )?lookup main suppress_prefixlength 0'\'' || ip rule add " o " priority 1040"; next}
     /pre-down .*to 10\.89\.0\.0\/16 iif ocisaas0/ {print "    pre-down ip rule del " o " 2>/dev/null || true"; next} {print}' "$f" >"$f.new"; mv "$f.new" "$f"
   sed -i.bak '/iif ocisaas0 .*lookup main/d' "$STATE/ip-rules"; printf '1040:\tfrom all %s\n' "$(echo "$OLD_SEL" | sed 's/iif ocisaas0 /iif ocisaas0 [detached] /')" >>"$STATE/ip-rules"
@@ -881,23 +924,23 @@ add_p1="$(grep -nx 'ip rule add to 10.89.0.0/16 iif ocisaas0 lookup main priorit
 add_pv="$(grep -nx 'ip rule add to 10.20.0.0/24 iif ocisaas0 lookup main priority 1041' "$CALLS" | cut -d: -f1)"
 del_old="$(grep -nx "ip rule del $OLD_SEL priority 1040" "$CALLS" | cut -d: -f1)"
 grep -q 'done    ncs_vlan' "$tmp/out" && [ -n "$add_p1" ] && [ -n "$add_pv" ] && [ -n "$del_old" ] && [ "$add_p1" -lt "$del_old" ] && [ "$add_pv" -lt "$del_old" ] \
-  && ! grep -q suppress_prefixlength "$STATE/ip-rules" && ! grep -v '^[[:space:]]*#' "$f" | grep -q suppress_prefixlength && cmp -s "$f" "$tmp/vlan5.full" \
+  && ! grep -q 'all iif ocisaas0 .*suppress_prefixlength' "$STATE/ip-rules" && ! grep -v '^[[:space:]]*#' "$f" | grep -q 'add iif ocisaas0 .*suppress_prefixlength' && cmp -s "$f" "$tmp/vlan5.full" \
   && grep -qxF "$(printf '1040:\tfrom all to 10.89.0.0/16 iif ocisaas0 [detached] lookup main')" "$STATE/ip-rules" && grep -qxF "$(printf '1041:\tfrom all to 10.20.0.0/24 iif ocisaas0 [detached] lookup main')" "$STATE/ip-rules" \
   && grep -q 'stale rules removed: 1 policy, 0 mangle' "$tmp/out" && ! grep -q '^ifup\|^ifdown\|ip link' "$CALLS" && vlan_run --check >/dev/null 2>&1 \
   && [ "$(route_of pod 10.10.10.11)" = 105 ] && [ "$(route_of pod 10.20.0.50)" = main ] && [ "$(route_of pod 10.89.0.9)" = main ] && [ "$(route_of pod)" = 105 ] \
   && ok "ncs_vlan: an apply over the old rule adds 1040 (pods' range) and 1041 (tenant VLAN) first, then removes the old rule, rewrites the file, and pods no longer reach the management network" \
   || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; diff "$tmp/vlan5.full" "$f"; bad "vlan apply over the old rule"; }
-: >"$CALLS"; vlan_run >/dev/null 2>&1 && [ ! -s "$CALLS" ] && [ "$(routing_items)" = 3 ] && ok "ncs_vlan: run again after the migration, nothing changes" || { cat "$CALLS"; cat "$STATE/ip-rules"; bad "vlan migration idempotent"; }
+: >"$CALLS"; vlan_run >/dev/null 2>&1 && [ ! -s "$CALLS" ] && [ "$(routing_items)" = 4 ] && ok "ncs_vlan: run again after the migration, nothing changes" || { cat "$CALLS"; cat "$STATE/ip-rules"; bad "vlan migration idempotent"; }
 # the old rule under another priority (made by hand) goes too
 old_fix; sed -i.bak 's/^1040:\(.*suppress_prefixlength.*\)$/900:\1/' "$STATE/ip-rules"
-vlan_run >"$tmp/out" 2>&1 && grep -qx "ip rule del $OLD_SEL priority 900" "$CALLS" && ! grep -q suppress_prefixlength "$STATE/ip-rules" && vlan_run --check >/dev/null 2>&1 \
+vlan_run >"$tmp/out" 2>&1 && grep -qx "ip rule del $OLD_SEL priority 900" "$CALLS" && ! grep -q 'all iif ocisaas0 .*suppress_prefixlength' "$STATE/ip-rules" && vlan_run --check >/dev/null 2>&1 \
   && ok "ncs_vlan: the old rule under another priority is found by what it selects and removed" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; bad "vlan old rule other priority"; }
 # the migration cannot be proved: the old rule comes back, the new ones go, the file is the old one; pods are never without a route
 old_fix; touch "$STATE/curl-fail"
 vlan_run >"$tmp/out" 2>&1 && bad "an unproved migration was kept"
 readd="$(grep -nx "ip rule add $OLD_SEL priority 1040" "$CALLS" | cut -d: -f1)"; del_p1="$(grep -nx 'ip rule del to 10.89.0.0/16 iif ocisaas0 lookup main priority 1040' "$CALLS" | cut -d: -f1)"
 grep -q 'FAILED  ncs_vlan' "$tmp/out" && cmp -s "$f" "$tmp/vlan5.oldfix" && [ -n "$readd" ] && [ -n "$del_p1" ] && [ "$readd" -lt "$del_p1" ] \
-  && [ "$(grep -c "iif ocisaas0 .*lookup main suppress_prefixlength 0" "$STATE/ip-rules")" = 1 ] && ! grep -q 'to 10\.89\.0\.0/16\|to 10\.20\.0\.0/24' "$STATE/ip-rules" \
+  && [ "$(grep -c "all iif ocisaas0 .*lookup main suppress_prefixlength 0" "$STATE/ip-rules")" = 1 ] && ! grep -q 'to 10\.89\.0\.0/16\|to 10\.20\.0\.0/24\|to 172\.30\.0\.0/16' "$STATE/ip-rules" \
   && grep -q 'iif ocisaas0 .*lookup 105' "$STATE/ip-rules" && ! grep -q '^ifup\|^ifdown\|ip link' "$CALLS" \
   && ok "ncs_vlan: a migration that cannot be proved puts the old rule back before taking the new ones away, and the old file with it" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules"; diff "$tmp/vlan5.oldfix" "$f"; bad "vlan migration rollback"; }
 rm -f "$STATE/curl-fail"
@@ -985,7 +1028,7 @@ for a in 18 19 20 21; do netmodel add "10.20.0.$a/24" eth0.5; done; echo 'defaul
 both_old() { old_fix; printf '1030:\tfrom all %s\n' "$OLD_M1" >>"$STATE/ip-rules"; printf '%s\n' '-i eth0 -m conntrack --ctstate NEW -j CONNMARK --set-mark 0x31' '-i ocisaas0 -m connmark --mark 0x31 -j CONNMARK --restore-mark' >>"$STATE/iptables"
   cp "$STATE/ip-rules" "$tmp/rules.both"; cp "$STATE/iptables" "$tmp/ipt.both"; cp "$f" "$tmp/vlan5.both"; : >"$CALLS"; }
 both_old; vlan_run >"$tmp/out" 2>&1 && grep -qx "ip rule del $OLD_SEL priority 1040" "$CALLS" && grep -qx "ip rule del $OLD_M1 priority 1030" "$CALLS" \
-  && ! grep -q 'suppress_prefixlength' "$STATE/ip-rules" && [ "$(mgmt_items)" = 0 ] && [ "$(routing_items)" = 3 ] && cmp -s "$STATE/iptables" "$tmp/ipt.full" && cmp -s "$f" "$tmp/vlan5.full" \
+  && ! grep -q 'all iif ocisaas0 .*suppress_prefixlength' "$STATE/ip-rules" && [ "$(mgmt_items)" = 0 ] && [ "$(routing_items)" = 4 ] && cmp -s "$STATE/iptables" "$tmp/ipt.full" && cmp -s "$f" "$tmp/vlan5.full" \
   && grep -q 'stale rules removed: 2 policy, 2 mangle' "$tmp/out" && vlan_run --check >/dev/null 2>&1 \
   && ok "ncs_vlan: a machine with the old suppress_prefixlength rule and the old management mark has both removed in one apply" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-rules" "$STATE/iptables"; bad "vlan both old"; }
 both_old; touch "$STATE/curl-fail"; vlan_run >"$tmp/out" 2>&1 && bad "an unproved removal of both old forms was kept"
@@ -1108,7 +1151,7 @@ vlan_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "the tenant VLAN on a 15-char
 grep -q 'done    ncs_vlan' "$tmp/out" && grep -qx 'auto vlan5' "$f" && grep -qx 'iface vlan5 inet static' "$f" && grep -qx "    vlan-raw-device $PI" "$f" && grep -q "ip link add link $PI name vlan5 type vlan id 5" "$f" \
   && grep -q 'post-up ip addr add 10.20.0.20/24 dev vlan5' "$f" && grep -q 'net.ipv4.conf.vlan5.rp_filter=2' "$f" && grep -q 'post-down ip link del vlan5' "$f" && ! grep -q "$PI\\.5" "$f" \
   && grep -q '|| ip rule add to 10.89.0.0/16 iif ocisaas0 lookup main priority 1040$' "$f" && grep -q '|| ip rule add to 10.20.0.0/24 iif ocisaas0 lookup main priority 1041$' "$f" \
-  && grep -q '|| ip rule add iif ocisaas0 lookup 105 priority 1045$' "$f" && [ "$(routing_items)" = 3 ] \
+  && grep -q '|| ip rule add iif ocisaas0 lookup 105 priority 1045$' "$f" && grep -q '|| ip rule add to 172.30.0.0/16 iif ocisaas0 lookup main suppress_prefixlength 0 priority 1042$' "$f" && [ "$(routing_items)" = 4 ] \
   && ! grep -q '0x31' "$f" && [ "$(route_of vlan5)" = 105 ] && [ "$(route_of pod)" = 105 ] \
   && grep -q 'ifup vlan5' "$CALLS" && grep -qx 'vlan5 10.20.0.19/24' "$STATE/ip-addrs" && grep -qx "$PI 10.10.10.170/24" "$STATE/ip-addrs" && vlan_run --check >/dev/null 2>&1 \
   && ok "ncs_vlan: on a 15-character parent the tenant VLAN is vlan5 (vlan-raw-device $PI), brought up, and then passes the check" || { cat "$tmp/out"; cat "$f"; cat "$CALLS"; bad "pi tenant vlan"; }
@@ -1185,7 +1228,7 @@ for V in eth0.5 vlan5; do
   [ "$(route_of pod)" = 105 ] && [ "$(route_of "$V")" = 105 ] && ok "ncs_vlan ($V): pods still leave by table 105, replies on the tenant VLAN by it" || bad "renumber pod routing ($V)"
   grep -qxF "$(printf '1041:\tfrom all to 10.20.0.0/16 iif ocisaas0 [detached] lookup main')" "$STATE/ip-rules" && ! grep -q 'to 10\.20\.0\.0/24' "$STATE/ip-rules" \
     && grep -qx 'ip rule del to 10.20.0.0/24 iif ocisaas0 lookup main priority 1041' "$CALLS" && grep -q '|| ip rule add to 10.20.0.0/16 iif ocisaas0 lookup main priority 1041$' "$f" && ! grep -q 'to 10\.20\.0\.0/24' "$f" \
-    && [ "$(route_of pod 10.20.200.9)" = main ] && [ "$(grep -c 'iif ocisaas0' "$STATE/ip-rules")" = 3 ] \
+    && [ "$(route_of pod 10.20.200.9)" = main ] && [ "$(grep -c 'iif ocisaas0' "$STATE/ip-rules")" = 4 ] \
     && ok "ncs_vlan ($V): the pods' tenant VLAN rule follows the network to 10.20.0.0/16, the /24 one removed, in place and in the file" || { cat "$CALLS"; cat "$STATE/ip-rules"; bad "renumber pod subnet rule ($V)"; }
   : >"$CALLS"; vlan16 >"$tmp/out" 2>&1 && vlan16 --check >/dev/null 2>&1 && [ ! -s "$CALLS" ] && ok "ncs_vlan ($V): after the renumbering --check is clean and a second run changes nothing" || { cat "$tmp/out"; cat "$CALLS"; bad "renumber idempotent ($V)"; }
 done
