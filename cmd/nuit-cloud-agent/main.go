@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -79,8 +80,10 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `nuit-cloud-agent `+version+`
 
-  enroll --url https://platform --code nce_... [--hostname name] [--state-dir dir] [--insecure-http]
-        Join the platform with an enrollment code from the admin portal. Run once, as root.
+  enroll --url https://platform --code nce_... [--resolver a.b.c.d:port]... [--fallback a.b.c.d:port]... [--hostname name] [--state-dir dir] [--insecure-http]
+        Join the platform with an enrollment code from the admin portal. Run once, as root. --resolver: the control plane resolver, which the
+        platform's name is looked up through instead of this machine's resolvers; --fallback: an address of the platform to use when its
+        name does not work. Both are kept until the platform names its own.
   run [--state-dir dir] [--insecure-http]
         Call the platform every 30 seconds and perform the tasks it signs. This is what the service runs.
   status [--state-dir dir]
@@ -109,21 +112,96 @@ func stateDirFlag(fs *flag.FlagSet) *string {
 	return fs.String("state-dir", def, "where the agent keeps its identity (readable by root only)")
 }
 
-func enroll(args []string) error {
-	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
-	url := fs.String("url", os.Getenv("NUIT_CLOUD_PLATFORM_URL"), "the platform's address, https://...")
-	code := fs.String("code", os.Getenv("NUIT_CLOUD_ENROLLMENT_CODE"), "an enrollment code from the admin portal")
+// enrollOptions is what `enroll` was given.
+type enrollOptions struct {
+	url, code, hostname, dir string
+	insecure                 bool
+	// resolvers and fallbacks are the control plane resolver's and the platform's fixed addresses given at enrolment, each `a.b.c.d:port`.
+	resolvers, fallbacks []string
+}
+
+// addressFlag is a flag that may be given more than once, each time one address.
+type addressFlag []string
+
+func (a *addressFlag) String() string     { return strings.Join(*a, ",") }
+func (a *addressFlag) Set(v string) error { *a = append(*a, v); return nil }
+
+// addressList checks the addresses given with a flag (or, when the flag was not given, in the environment variable's comma- or space-separated
+// list): each must be valid, at most four, and the same address twice counts once. With defaultPort set, an address without a port takes it.
+func addressList(what, example string, given []string, env, defaultPort string, valid func(string) bool) ([]string, error) {
+	if len(given) == 0 {
+		given = strings.FieldsFunc(env, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+	}
+	var out []string
+	for _, a := range given {
+		a = strings.TrimSpace(a)
+		if defaultPort != "" && !strings.Contains(a, ":") {
+			a += ":" + defaultPort
+		}
+		if !valid(a) {
+			return nil, fmt.Errorf("%s %q is not a private IPv4 address and port (like %s)", what, a, example)
+		}
+		dup := false
+		for _, have := range out {
+			dup = dup || have == a
+		}
+		if !dup {
+			out = append(out, a)
+		}
+	}
+	if len(out) > client.MaxResolvers {
+		return nil, fmt.Errorf("at most %d %s addresses", client.MaxResolvers, what)
+	}
+	return out, nil
+}
+
+func parseEnroll(args []string, getenv func(string) string) (enrollOptions, error) {
+	var o enrollOptions
+	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	url := fs.String("url", getenv("NUIT_CLOUD_PLATFORM_URL"), "the platform's address, https://...")
+	code := fs.String("code", getenv("NUIT_CLOUD_ENROLLMENT_CODE"), "an enrollment code from the admin portal")
 	hostname := fs.String("hostname", "", "the name to enrol under (default: this machine's hostname)")
-	insecure := insecureFlag(fs)
-	dir := stateDirFlag(fs)
-	_ = fs.Parse(args)
-	if *url == "" || *code == "" {
-		return fmt.Errorf("--url and --code are needed")
+	var resolvers, fallbacks addressFlag
+	fs.Var(&resolvers, "resolver", "the control plane resolver, `a.b.c.d:port` (port 53 if left out), to look the platform's name up through instead of this machine's resolvers; repeat for each (default: NUIT_CLOUD_CONTROL_PLANE_RESOLVERS)")
+	fs.Var(&fallbacks, "fallback", "an address of the platform, `a.b.c.d:port`, to connect to when its name does not work; repeat for each (default: NUIT_CLOUD_FALLBACK_ADDRESSES)")
+	insecure := fs.Bool("insecure-http", getenv("NUIT_CLOUD_AGENT_INSECURE_HTTP") == "1", "allow a plain http:// platform address (a trusted test network only)")
+	defDir := getenv("NUIT_CLOUD_AGENT_STATE_DIR")
+	if defDir == "" {
+		defDir = defaultStateDir
 	}
-	if _, err := state.Load(*dir); err == nil {
-		return fmt.Errorf("this machine is already enrolled (state in %s); remove that directory first to enrol again", *dir)
+	dir := fs.String("state-dir", defDir, "where the agent keeps its identity (readable by root only)")
+	if err := fs.Parse(args); err != nil {
+		return o, err
 	}
-	name := *hostname
+	if fs.NArg() > 0 {
+		return o, fmt.Errorf("unexpected %q", fs.Arg(0))
+	}
+	o.url, o.code, o.hostname, o.dir, o.insecure = *url, *code, *hostname, *dir, *insecure
+	if o.url == "" || o.code == "" {
+		return o, fmt.Errorf("--url and --code are needed")
+	}
+	var err error
+	if o.resolvers, err = addressList("control plane resolver", "10.10.10.140:53", resolvers, getenv("NUIT_CLOUD_CONTROL_PLANE_RESOLVERS"), "53", client.ValidResolver); err != nil {
+		return o, err
+	}
+	if o.fallbacks, err = addressList("fallback", "10.10.10.140:8443", fallbacks, getenv("NUIT_CLOUD_FALLBACK_ADDRESSES"), "", client.ValidFallback); err != nil {
+		return o, err
+	}
+	return o, nil
+}
+
+func enroll(args []string) error {
+	o, err := parseEnroll(args, os.Getenv)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := state.Load(o.dir); err == nil {
+		return fmt.Errorf("this machine is already enrolled (state in %s); remove that directory first to enrol again", o.dir)
+	}
+	name := o.hostname
 	if name == "" {
 		h, err := os.Hostname()
 		if err != nil {
@@ -131,25 +209,41 @@ func enroll(args []string) error {
 		}
 		name = strings.ToLower(h)
 	}
-	c, err := client.New(*url, version, *insecure)
+	c, err := client.New(o.url, version, o.insecure)
 	if err != nil {
 		return err
 	}
+	// the enrolment itself already looks the platform's name up through the control plane resolver, and falls back to the given addresses
+	c.SetResolvers(o.resolvers)
+	c.SetFallbacks(o.fallbacks)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	res, err := c.Enroll(ctx, *code, name)
+	res, err := c.Enroll(ctx, o.code, name)
 	if err != nil {
 		return err
 	}
-	st := state.New(*dir)
+	st := state.New(o.dir)
 	st.PlatformURL, st.MachineID, st.Name, st.Credential = c.BaseURL, res.MachineID, res.Name, res.Credential
 	st.TrustedKeys, st.EnrolledAt = res.TaskSigning.Keys, time.Now().UTC()
-	st.Fallbacks = c.SetFallbacks(res.FallbackAddresses)
+	st.Fallbacks, st.Resolvers = enrolledRoutes(c, o, res)
 	if err := st.Save(); err != nil {
 		return fmt.Errorf("enrolled, but could not save the identity (the code is now used up): %w", err)
 	}
 	fmt.Printf("enrolled as %s (machine %s); it will check in every %d seconds\n", res.Name, res.MachineID, res.PollIntervalSeconds)
 	return nil
+}
+
+// enrolledRoutes is what an enrolment keeps: the platform's own lists when its answer names them, otherwise what was given to enroll (an
+// older platform names no control plane resolver; one with none configured names no fallback). The first check-in can still change both.
+func enrolledRoutes(c *client.Client, o enrollOptions, res *client.EnrollResponse) (fallbacks, resolvers []string) {
+	fallbacks, resolvers = o.fallbacks, o.resolvers
+	if len(res.FallbackAddresses) > 0 || len(o.fallbacks) == 0 {
+		fallbacks = c.SetFallbacks(res.FallbackAddresses)
+	}
+	if len(res.ControlPlaneResolvers) > 0 {
+		resolvers = c.SetResolvers(res.ControlPlaneResolvers)
+	}
+	return fallbacks, resolvers
 }
 
 func run(args []string) error {
@@ -167,6 +261,7 @@ func run(args []string) error {
 	}
 	c.Credential = st.Credential
 	c.SetFallbacks(st.Fallbacks)
+	c.SetResolvers(st.ResolverList())
 	facts := observe.Real()
 	facts.Clock = c.ClockOffset
 	if u, err := url.Parse(c.BaseURL); err == nil {
@@ -205,6 +300,11 @@ func run(args []string) error {
 				logger.Printf("could not save the platform's fallback addresses: %v", err)
 			}
 		},
+		ResolverSink: func(list []string) {
+			if err := st.SetResolvers(c.SetResolvers(list)); err != nil {
+				logger.Printf("could not save the control plane resolver's addresses: %v", err)
+			}
+		},
 		Route:        c.Route,
 		ClockOffset:  c.ClockOffset,
 		MachineTasks: machineTasks,
@@ -213,6 +313,7 @@ func run(args []string) error {
 			Survey:              func(ctx context.Context) survey.Report { return survey.Collect(ctx, survey.Real()) },
 			Profiles:            profiles.Runner{},
 			PlatformURL:         c.BaseURL,
+			PlatformRoutes:      c.ProofRoutes,
 			Runtime:             runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")},
 			ControlPlane:        controlplane.Provisioner{Source: c, Fetcher: runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")}, StageDir: filepath.Join(*dir, "stage"), PlatformURL: c.BaseURL},
 			Ingress:             ingress.Provisioner{Source: c},
@@ -242,6 +343,12 @@ func status(args []string) error {
 	}
 	keys := st.KeyIDs()
 	fmt.Printf("name:        %s\nmachine id:  %s\nplatform:    %s\nenrolled at: %s\ntrusted keys: %s\nagent:       %s\n", st.Name, st.MachineID, st.PlatformURL, st.EnrolledAt.Format(time.RFC3339), strings.Join(keys, ", "), version)
+	if r := st.ResolverList(); len(r) > 0 {
+		fmt.Printf("control plane resolvers: %s\n", strings.Join(r, ", "))
+	}
+	if len(st.Fallbacks) > 0 {
+		fmt.Printf("fallback addresses: %s\n", strings.Join(st.Fallbacks, ", "))
+	}
 	return nil
 }
 
@@ -288,6 +395,7 @@ func selftest(args []string) error {
 	}
 	c.Credential = st.Credential
 	c.SetFallbacks(st.Fallbacks)
+	c.SetResolvers(st.ResolverList())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := c.CheckIn(ctx); err != nil {

@@ -23,6 +23,19 @@ nuit-cloud-agent survey     # read this machine and print what the platform woul
 
 `--url` must be `https://`. `--insecure-http` allows plain `http://` for a trusted test network only, because the enrollment code and the agent's credential must not cross a network in the clear.
 
+`--resolver a.b.c.d:port` (repeat for each, at most four; port 53 when left out; default `NUIT_CLOUD_CONTROL_PLANE_RESOLVERS`, comma-separated) names the **control plane resolver** (nuit-cloud/nuit-cloud#259, #260): the platform's name is then looked up there, never through the machine's own resolvers, from the enrolment on. `--fallback a.b.c.d:port` (default `NUIT_CLOUD_FALLBACK_ADDRESSES`) names fixed addresses of the platform for when its name does not work. Both must be private IPv4 addresses; anything else is refused. They are kept until the platform names its own lists (below).
+
+### How the agent reaches the platform (nuit-cloud/nuit-cloud#69, #260)
+
+The enroll and check-in answers carry `fallbackAddresses` and `controlPlaneResolvers` (each a list of `a.b.c.d:port`, private IPv4, at most four; anything else is dropped). Absent means unchanged (an older platform); an empty list clears them. Both are kept in the state file (`fallbacks`, `controlPlaneResolvers`). Every call, download (a new agent build, the runtime and other bundles, task definitions) and the network features' proofs take the same routes, in this order, starting with the one that worked last:
+
+1. **by name**: with control plane resolver addresses known, the name is asked of each in turn (Go's own resolver, sent to that address only, 3 s each, as an absolute name so no search domain is tried; `/etc/hosts` is still read first, as for any lookup) and each address it gives is tried. The machine's `/etc/resolv.conf` is never asked for the platform's name then, and stays the platform resolvers for everything else on the machine. With none known, the name is looked up as any other.
+2. **by each fallback address**: the connection goes to the address, the request (and the certificate check) is still for the platform's name.
+
+When no control plane resolver answers, the name route fails like an unreachable platform and the fallback addresses are tried; a platform that answers, even with a refusal, is never retried elsewhere. `status` shows both lists.
+
+**The network features' proofs.** A `profile-apply` whose feature proves it can still reach the platform after a network change (`nuit-cloud-address`, `nuit-cloud-vlan`, `nuit-cloud-platform-network`, `nuit-cloud-wired`) is given, besides `NCS_PLATFORM_URL`, `NCS_PLATFORM_ROUTES`: the routes above as the agent sees them just before the task, best first, space-separated, each `name`, `resolve=<host>:<port>:<address>` (an address the control plane resolver gave then: curl `--resolve`) or `connect-to=<host>:<port>:<address>:<port>` (a fallback: curl `--connect-to`). The agent checks each against a fixed pattern and the platform's own host before it reaches the script, and the script (`platform_reach` in `features.sh`) again; `--interface <new address>` is kept on every route. With a control plane resolver known there is no `name` route; when it does not answer and there is no fallback the list is empty and the change is not proved, so it is put back.
+
 The agent keeps its identity in `/var/lib/nuit-cloud-agent/state.json` (mode 0600, root only), written atomically.
 
 ## Installing on a machine
@@ -58,7 +71,7 @@ make build     # static binaries in dist/ (VERSION=1.2.3 to set the version)
 
 ## connectivity-check (read-only)
 
-Params `{targets: [{id, kind: tcp|https|dns, host, port?, path?, sni?}]}` (1 to 32; `path` and `sni` for https only). Result `{results: [{id, ok, ms, detail}]}` in target order. `detail` is `connected`, `HTTP <status>` or `resolved <ipv4>` on success, otherwise one class word: `refused`, `timeout`, `unreachable`, `dns-failed`, `tls-verify-failed`, `tls-handshake-failed`, `reset`, `other`. Hosts are re-validated by the agent (DNS name or non-loopback, non-link-local, non-multicast IPv4); no redirects are followed, no credentials sent; 8 in parallel, 5 s each, 60 s overall.
+Params `{targets: [{id, kind: tcp|https|dns, host, port?, path?, sni?, servers?}]}` (1 to 32; `path` and `sni` for https only). `servers` (dns and https only, at most four, each a private IPv4 `a.b.c.d:port`) is the control plane resolver (nuit-cloud/nuit-cloud#260): the host is then looked up through those servers only, never the machine's own resolvers, and an https target connects to the first address found (the request and the certificate check are still for the host); absent or empty, the machine's resolvers as before. Result `{results: [{id, ok, ms, detail}]}` in target order. `detail` is `connected`, `HTTP <status>` or `resolved <ipv4>` on success, otherwise one class word: `refused`, `timeout`, `unreachable`, `dns-failed`, `tls-verify-failed`, `tls-handshake-failed`, `reset`, `other`. Hosts are re-validated by the agent (DNS name or non-loopback, non-link-local, non-multicast IPv4); no redirects are followed, no credentials sent; 8 in parallel, 5 s each, 60 s overall.
 
 ## service-log (read-only)
 

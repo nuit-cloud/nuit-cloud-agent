@@ -598,6 +598,32 @@ cmp -s "$tmp/eth0.before" "$ROOT/etc/network/interfaces.d/eth0" && [ ! -e "$ROOT
   && grep -q 'ifup --force eth0' "$CALLS" && grep -q 'FAILED  ncs_address' "$tmp/out" && grep -q 'old configuration was put back' "$tmp/out" \
   && ok "ncs_address: when the platform cannot be reached from the new address the files and addresses are restored and DHCP restarted" || { cat "$tmp/out"; cat "$CALLS"; cat "$STATE/ip-addrs"; bad "address rollback"; }
 
+# the proof reaches the platform the way the agent does (nuit-cloud/nuit-cloud#260): by each route in NCS_PLATFORM_ROUTES, in order, never by the
+# machine's own resolvers when the agent did not say `name`. curl here answers only for the route in $STATE/curl-only, and records the others.
+stub curl '[ ! -e "$STATE/curl-fail" ] || exit 7
+if [ -e "$STATE/curl-only" ]; then case " $* " in *" $(cat "$STATE/curl-only") "*) ;; *) echo "curl-refused $*" >>"$CALLS"; exit 7;; esac; fi
+echo "curl $*" >>"$CALLS"'
+mk_net 10.10.10.170; printf '%s' '--connect-to agent.example:443:10.10.10.140:8443' >"$STATE/curl-only"
+export NCS_PLATFORM_ROUTES="resolve=agent.example:443:10.32.0.254 connect-to=agent.example:443:10.10.10.140:8443"
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "address change by the routes"; }
+line_of_calls() { grep -n -- "$1" "$CALLS" | head -1 | cut -d: -f1; }
+grep -q 'done    ncs_address' "$tmp/out" && grep -q '^curl-refused .*--interface 10.10.10.171 --resolve agent.example:443:10.32.0.254 .*agent.example/api/agent/download/VERSION' "$CALLS" \
+  && grep -q '^curl .*--interface 10.10.10.171 --connect-to agent.example:443:10.10.10.140:8443 .*agent.example/api/agent/download/VERSION' "$CALLS" \
+  && [ "$(line_of_calls 'resolve agent.example')" -lt "$(line_of_calls '^curl .*--connect-to')" ] && ! grep -E '^curl(-refused)? ' "$CALLS" | grep -v -e '--resolve ' -e '--connect-to ' | grep -q . \
+  && ok "ncs_address: the proof tries the control plane resolver's address, then the fallback, from the new address, and never the name by the machine's resolvers" || { cat "$tmp/out"; cat "$CALLS"; bad "proof by the routes"; }
+# the agent knows no route that works now: nothing can prove the change, so it is put back without asking anyone
+mk_net 10.10.10.170; rm -f "$STATE/curl-only"; export NCS_PLATFORM_ROUTES=""
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "a change was kept with no route to prove it"
+grep -q 'FAILED  ncs_address' "$tmp/out" && grep -qx 'eth0 10.10.10.170/24' "$STATE/ip-addrs" && ! grep -q '^curl' "$CALLS" \
+  && ok "ncs_address: with no route to the platform the change is not proved and is put back, and the name is not looked up" || { cat "$tmp/out"; cat "$CALLS"; bad "no route"; }
+# a route that is not one the agent makes is skipped, and nothing in it reaches curl or a shell
+mk_net 10.10.10.170; export NCS_PLATFORM_ROUTES="connect-to=agent.example:443:10.0.0.1:8443\$(touch\${IFS}$STATE/pwned) bogus=1 resolve= name"
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 || { cat "$tmp/out"; cat "$CALLS"; bad "address change by name after bad routes"; }
+[ ! -e "$STATE/pwned" ] && ! grep '^curl' "$CALLS" | grep -q -e 'touch' -e 'bogus' -e '--resolve' -e '--connect-to' && grep -q '^curl .*--interface 10.10.10.171 -o /dev/null https://agent.example/api/agent/download/VERSION' "$CALLS" \
+  && ok "ncs_address: a route with other characters, or of an unknown kind, is skipped and the next one proves the change" || { cat "$tmp/out"; cat "$CALLS"; bad "bad routes"; }
+unset NCS_PLATFORM_ROUTES; rm -f "$STATE/curl-only"
+stub curl '[ ! -e "$STATE/curl-fail" ] && echo "curl $*" >>"$CALLS"'
+
 # refusals change nothing and arm nothing
 mk_net 10.10.10.170; touch "$STATE/arping-dupe"
 addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "a duplicate address was taken"
@@ -1591,6 +1617,11 @@ grep -q 'switched back on' "$tmp/out" && grep -q 'ip link set wlan0 up' "$CALLS"
   && ok "ncs_wifi_off: when the platform is lost the interface comes back and nothing is removed" || { cat "$tmp/out"; cat "$CALLS"; bad "wifi rollback"; }
 wifi_net wlan0; wifi_run >"$tmp/out" 2>&1 && bad "Wi-Fi was turned off while it carried the default route"
 grep -q 'MANUAL  ncs_wifi_off' "$tmp/out" && ! grep -q 'ip link' "$CALLS" && ok "ncs_wifi_off: the default route on Wi-Fi is left to a person (connect a cable)" || { cat "$tmp/out"; bad "wifi default route"; }
+wifi_net; export NCS_PLATFORM_ROUTES="connect-to=agent.example:443:10.10.10.140:8443"
+wifi_run >"$tmp/out" 2>&1 || { cat "$tmp/out"; bad "wifi apply by a fallback"; }
+unset NCS_PLATFORM_ROUTES
+grep -q '^curl .*--connect-to agent.example:443:10.10.10.140:8443 .*agent.example/api/agent/download/VERSION' "$CALLS" && ! grep '^curl ' "$CALLS" | grep -v -q -e '--connect-to' \
+  && ok "ncs_wifi_off: the proof goes by the route the agent passed" || { cat "$tmp/out"; cat "$CALLS"; bad "wifi route"; }
 export ROOT="$OLDROOT2"
 # 13. ncs_login: the platform's public key is added to the login account's authorized_keys, and nothing else is touched
 ssh-keygen -q -t ed25519 -N '' -C platform -f "$tmp/platkey"; PK="$(cat "$tmp/platkey.pub")"

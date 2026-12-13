@@ -68,6 +68,9 @@ type Loop struct {
 	// FallbackSink is told the fixed addresses the platform names for reaching it when its name does not work (an empty list clears
 	// them). It is not called when the platform says nothing about them.
 	FallbackSink func(list []string)
+	// ResolverSink is told the control plane resolver's addresses the platform names (an empty list clears them). It is not called when the
+	// platform says nothing about them (an older platform).
+	ResolverSink func(list []string)
 	// Route says how the platform was last reached, for the log.
 	Route func() string
 	// ClockOffset is the platform's time minus this machine's, if it has been measured. A task's expiry is judged by this machine's time plus it.
@@ -120,6 +123,9 @@ func (l *Loop) Once(ctx context.Context) (time.Duration, error) {
 	}
 	if l.FallbackSink != nil && resp.FallbackAddresses != nil {
 		l.FallbackSink(*resp.FallbackAddresses)
+	}
+	if l.ResolverSink != nil && resp.ControlPlaneResolvers != nil {
+		l.ResolverSink(*resp.ControlPlaneResolvers)
 	}
 	interval := time.Duration(resp.PollIntervalSeconds) * time.Second
 	if interval <= 0 {

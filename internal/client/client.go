@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cpresolver"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/taskverify"
 )
 
@@ -26,6 +27,10 @@ import (
 // SetFallbacks). A fallback is only a different place to connect to: the request is still for the platform's name, so the
 // certificate is checked against that name and an address that is not really the platform cannot be talked to. This is what keeps
 // an agent in touch when the platform's name cannot be resolved, or what the name points at is down.
+//
+// When the platform has named the control plane resolver (see SetResolvers), the platform's name is looked up there and never through the
+// machine's own resolvers (nuit-cloud/nuit-cloud#260): the agent is a control plane service, so it depends only on the control plane it is
+// reaching. If no control plane resolver answers, the name route fails like any unreachable route and the fallback addresses are tried.
 type Client struct {
 	BaseURL    string
 	HTTP       *http.Client
@@ -44,8 +49,13 @@ type Client struct {
 	offset      time.Duration
 	offsetKnown bool
 
+	// host and port are the platform's, from BaseURL: what the name route connects to.
+	host, port string
+
 	mu        sync.Mutex
 	fallbacks []string
+	// resolvers are the control plane resolver's addresses (`a.b.c.d:port`); none: the name is looked up as any other.
+	resolvers []string
 	// wanted is what the platform last asked to be sent with the check-in; sent is what the agent last sent of each kind, and when it last read it.
 	wanted []Want
 	sent   map[string]sentRecord
@@ -58,8 +68,14 @@ type routeKey struct{}
 // MaxFallbacks is how many fixed addresses an agent keeps.
 const MaxFallbacks = 4
 
-// validFallback is ValidFallback; a test replaces it to use a loopback server.
-var validFallback = ValidFallback
+// MaxResolvers is how many control plane resolver addresses an agent keeps.
+const MaxResolvers = cpresolver.Max
+
+// validFallback is ValidFallback and validResolver ValidResolver; a test replaces them to use loopback servers.
+var (
+	validFallback = ValidFallback
+	validResolver = ValidResolver
+)
 
 // ValidFallback reports whether s is `host:port` with a private IPv4 host. A platform that tells an agent to connect to a public
 // address is refused: fallbacks exist for the platform's own network.
@@ -76,17 +92,14 @@ func ValidFallback(s string) bool {
 	return err == nil && n >= 1 && n <= 65535
 }
 
+// ValidResolver reports whether s is a control plane resolver address the agent will ask: `a.b.c.d:port`, a private IPv4 address. A
+// public resolver is refused, as a public fallback is: the control plane resolver is on the platform's own network.
+func ValidResolver(s string) bool { return cpresolver.ValidAddress(s) }
+
 // SetFallbacks replaces the fixed addresses to try when the name does not work, keeping only valid ones (at most MaxFallbacks),
 // and returns what it kept.
 func (c *Client) SetFallbacks(list []string) []string {
-	var kept []string
-	seen := map[string]bool{}
-	for _, a := range list {
-		if len(kept) < MaxFallbacks && validFallback(a) && !seen[a] {
-			kept = append(kept, a)
-			seen[a] = true
-		}
-	}
+	kept := cpresolver.Keep(list, validFallback)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fallbacks = kept
@@ -96,11 +109,30 @@ func (c *Client) SetFallbacks(list []string) []string {
 	return kept
 }
 
-// Route says how the platform was last reached: its name, or a fixed address.
+// SetResolvers replaces the control plane resolver's addresses the platform's name is looked up through, keeping only valid ones (at most
+// MaxResolvers), and returns what it kept. None (an empty list) means the name is looked up as before, by the machine's own resolvers.
+func (c *Client) SetResolvers(list []string) []string {
+	kept := cpresolver.Keep(list, validResolver)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resolvers = kept
+	return kept
+}
+
+func (c *Client) knownResolvers() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.resolvers...)
+}
+
+// Route says how the platform was last reached: its name (through the control plane resolver when there is one), or a fixed address.
 func (c *Client) Route() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.preferred == 0 || c.preferred > len(c.fallbacks) {
+		if len(c.resolvers) > 0 {
+			return "by name through the control plane resolver"
+		}
 		return "by name"
 	}
 	return "by address " + c.fallbacks[c.preferred-1]
@@ -119,7 +151,9 @@ func (c *Client) order() []int {
 	return routes
 }
 
-// dial is the transport's way of connecting: to the address the request names, unless the request was given a fallback route.
+// dial is the transport's way of connecting: to the address the request names, unless the request was given a fallback route. On the
+// name route, the platform's name is looked up through the control plane resolver when there is one (never the machine's resolvers), and
+// each address it gives is tried in turn.
 func (c *Client) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := &net.Dialer{Timeout: 10 * time.Second}
 	if r, ok := ctx.Value(routeKey{}).(int); ok && r > 0 {
@@ -133,7 +167,30 @@ func (c *Client) dial(ctx context.Context, network, addr string) (net.Conn, erro
 			return d.DialContext(ctx, network, target)
 		}
 	}
-	return d.DialContext(ctx, network, addr)
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || !strings.EqualFold(host, c.host) || net.ParseIP(host) != nil {
+		return d.DialContext(ctx, network, addr) // not the platform's name (a proxy, an address): as it is
+	}
+	resolvers := c.knownResolvers()
+	if len(resolvers) == 0 {
+		return d.DialContext(ctx, network, addr)
+	}
+	ips, err := cpresolver.Lookup(ctx, resolvers, host)
+	if err != nil {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: fmt.Errorf("the platform's name could not be looked up: %w", err)}
+	}
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
 }
 
 // New makes a client. It refuses a plain-http address unless allowInsecureHTTP is set: the enrollment code and the agent's
@@ -146,7 +203,10 @@ func New(baseURL, version string, allowInsecureHTTP bool) (*Client, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && allowInsecureHTTP) {
 		return nil, errors.New("the platform address must be https:// (pass --insecure-http only for a trusted test network)")
 	}
-	c := &Client{BaseURL: u.String(), Version: version}
+	c := &Client{BaseURL: u.String(), Version: version, host: u.Hostname(), port: u.Port()}
+	if c.port == "" {
+		c.port = map[string]string{"https": "443", "http": "80"}[u.Scheme]
+	}
 	// Each request makes its own connection, so which route it used is never a pooled connection's doing.
 	c.HTTP = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: c.dial, DisableKeepAlives: true, TLSHandshakeTimeout: 10 * time.Second, Proxy: http.ProxyFromEnvironment}}
 	return c, nil
@@ -176,6 +236,9 @@ type EnrollResponse struct {
 	} `json:"taskSigning"`
 	// FallbackAddresses are fixed places to connect to when the platform's name does not work (omitted: none configured).
 	FallbackAddresses []string `json:"fallbackAddresses,omitempty"`
+	// ControlPlaneResolvers are the control plane resolver's addresses (`a.b.c.d:port`) to look the platform's name up through (omitted or
+	// empty: none configured, or an older platform).
+	ControlPlaneResolvers []string `json:"controlPlaneResolvers,omitempty"`
 }
 
 // CheckInResponse is the answer to a routine call: when to call again, and the signed tasks waiting.
@@ -186,6 +249,9 @@ type CheckInResponse struct {
 	Tasks               []taskverify.Envelope `json:"tasks"`
 	// FallbackAddresses: see EnrollResponse. Absent means unchanged; an empty list clears them.
 	FallbackAddresses *[]string `json:"fallbackAddresses,omitempty"`
+	// ControlPlaneResolvers: see EnrollResponse. Absent (an older platform) means unchanged; an empty list clears them, and the name is looked
+	// up by the machine's own resolvers again.
+	ControlPlaneResolvers *[]string `json:"controlPlaneResolvers,omitempty"`
 	// Observe is what the platform wants sent with the check-in and how often. Absent means unchanged; an empty list asks for none.
 	Observe *[]Want `json:"observe,omitempty"`
 	// ServerTime is the platform's time as it answered (RFC 3339): what a task's expiry is judged against, so a machine whose own clock is wrong still runs

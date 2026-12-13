@@ -19,6 +19,43 @@ net_resolves() { # net_resolves [host]
   return 3
 }
 
+# The proof a network change makes before it is kept: the platform answers (GET /api/agent/download/VERSION, which needs no credential).
+# The agent passes NCS_PLATFORM_URL and, with it, NCS_PLATFORM_ROUTES (nuit-cloud/nuit-cloud#260): the ways it reaches the platform itself,
+# best first, space-separated, so the proof does not depend on the machine's own resolvers. `name` (curl looks the name up), `resolve=<host>:
+# <port>:<address>` (the name at an address the control plane resolver gave the agent just before the task: curl --resolve) and
+# `connect-to=<host>:<port>:<address>:<port>` (a fallback address: curl --connect-to). TLS is checked against the platform's name on every
+# route. Unset (an older agent): by name, as before; set and empty: the agent knows no route that works now, so nothing can prove the change.
+# platform_reach [curl options...]: one try by each route, in order; 0 as soon as one answers
+platform_reach() {
+  for _pr in ${NCS_PLATFORM_ROUTES-name}; do
+    case "$_pr" in
+      name) _pr_opt="" ;;
+      resolve=*) _pr_opt=--resolve ;;
+      connect-to=*) _pr_opt=--connect-to ;;
+      *) continue ;;
+    esac
+    _pr_val="${_pr#*=}"
+    if [ -n "$_pr_opt" ]; then
+      case "$_pr_val" in ''|*[!A-Za-z0-9.:-]*) continue ;; esac   # only what the agent sends: a host, ports and addresses
+      curl -fsS --connect-timeout 5 --max-time 15 "$@" "$_pr_opt" "$_pr_val" -o /dev/null "$NCS_PLATFORM_URL/api/agent/download/VERSION" 2>/dev/null && return 0
+    else
+      curl -fsS --connect-timeout 5 --max-time 15 "$@" -o /dev/null "$NCS_PLATFORM_URL/api/agent/download/VERSION" 2>/dev/null && return 0
+    fi
+  done
+  return 1
+}
+# platform_prove [curl options...]: platform_reach up to six times, 5 s apart, and not started again after two minutes (a rollback timer
+# that waits ADDR_ROLLBACK_SECONDS, 180 s, must not fire while it is still trying)
+platform_prove() {
+  _pp_end=$(( $(date +%s) + 120 ))
+  for _ in 1 2 3 4 5 6; do
+    platform_reach "$@" && return 0
+    [ "$(date +%s)" -lt "$_pp_end" ] || return 1
+    sleep 5
+  done
+  return 1
+}
+
 f_docker_ok() { command -v docker >/dev/null 2>&1 && systemctl is-enabled --quiet docker 2>/dev/null; }
 f_docker_do() {
   if ! command -v docker >/dev/null 2>&1; then
@@ -657,7 +694,8 @@ f_ncs_log_root_do() {
 #     that works; the interface is never taken down (VLANs and containers on it stay up);
 #   * only ifupdown (Debian's default) is handled; NetworkManager, systemd-networkd or an address in another subnet are reported
 #     MANUAL and left alone.
-# The agent passes NCS_MANAGEMENT_ADDRESS (from the signed task) and NCS_PLATFORM_URL (what to reach to prove it works).
+# The agent passes NCS_MANAGEMENT_ADDRESS (from the signed task) and NCS_PLATFORM_URL (what to reach to prove it works), with
+# NCS_PLATFORM_ROUTES (how to reach it without the machine's own resolvers: platform_reach).
 # Another subnet is handled only when it is a tagged VLAN the platform names (nuit-cloud/nuit-cloud#197): the agent then also passes
 # NCS_MANAGEMENT_VLAN, NCS_MANAGEMENT_PREFIX and NCS_MANAGEMENT_GATEWAY, and the address moves onto the VLAN's interface (<parent>.<vlan>,
 # or vlan<vlan> where that name would not fit: vlan_ifname) together with the machine's default route (addr_vlan_ok and addr_vlan_do).
@@ -917,10 +955,7 @@ STATIC
   # 6. proof: the platform must be reachable from the new address
   proved=0
   if [ -n "${NCS_PLATFORM_URL:-}" ]; then
-    for _ in 1 2 3 4 5 6; do
-      if curl -fsS --max-time 15 --interface "$target" -o /dev/null "$NCS_PLATFORM_URL/api/agent/download/VERSION" 2>/dev/null; then proved=1; break; fi
-      sleep 5
-    done
+    platform_prove --interface "$target" && proved=1
   else
     ping -c 2 -W 3 -I "$target" "$A_GW" >/dev/null 2>&1 && proved=1
   fi
@@ -1091,10 +1126,7 @@ ROLLBACK
   # 4. proof: the VLAN's gateway answers on the VLAN, and the platform answers from the new address
   ping -c 2 -W 3 -I "$mvif" "$mgw" >/dev/null 2>&1 || { addr_vlan_undo "the gateway $mgw did not answer on $mvif"; return 1; }
   proved=0
-  for _ in 1 2 3 4 5 6; do
-    if curl -fsS --max-time 15 --interface "$target" -o /dev/null "$NCS_PLATFORM_URL/api/agent/download/VERSION" 2>/dev/null; then proved=1; break; fi
-    sleep 5
-  done
+  platform_prove --interface "$target" && proved=1
   [ "$proved" = 1 ] || { addr_vlan_undo "the platform could not be reached from $target on $mvif"; return 1; }
 
   # 5. the old address goes, only now; then nothing else may have been lost (the tenant VLAN, tenant addresses, routes): what is
@@ -1502,11 +1534,8 @@ vlan_drop_old_routes() {
 # vlan_prove: the platform answers (or, with no platform address given, the management gateway)
 vlan_prove() {
   if [ -n "${NCS_PLATFORM_URL:-}" ]; then
-    for _ in 1 2 3 4 5 6; do
-      curl -fsS --max-time 15 -o /dev/null "$NCS_PLATFORM_URL/api/agent/download/VERSION" 2>/dev/null && return 0
-      sleep 5
-    done
-    return 1
+    platform_prove
+    return
   fi
   ping -c 2 -W 3 "$A_GW" >/dev/null 2>&1
 }
@@ -1931,14 +1960,8 @@ f_ncs_wifi_off_ok() {
   return 0
 }
 wifi_proof() {
-  if [ -n "${NCS_PLATFORM_URL:-}" ]; then
-    for _ in 1 2 3 4 5 6; do
-      curl -fsS --max-time 15 -o /dev/null "$NCS_PLATFORM_URL/api/agent/download/VERSION" 2>/dev/null && return 0
-      sleep 5
-    done
-    return 1
-  fi
-  return 1
+  [ -n "${NCS_PLATFORM_URL:-}" ] || return 1
+  platform_prove
 }
 wifi_default_dev() { _d="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"; [ -z "$_d" ] || addr_lower "$_d"; }
 f_ncs_wifi_off_do() {

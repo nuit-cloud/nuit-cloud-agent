@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -67,6 +68,10 @@ type Runner struct {
 	Profiles ProfileRunner
 	// PlatformURL is the platform's address, handed to the network feature as the thing it must still reach from the new address.
 	PlatformURL string
+	// PlatformRoutes says, just before a network change is applied, how the platform can be reached the way the agent reaches it (through the
+	// control plane resolver, then the fallback addresses: client.ProofRoutes), handed to the feature with PlatformURL as NCS_PLATFORM_ROUTES so
+	// its proof does not depend on the machine's own resolvers (nuit-cloud/nuit-cloud#260). Nil: the proof looks the name up as before.
+	PlatformRoutes func(ctx context.Context) []string
 	// Runtime stages the Nuit Container Service runtime's files for a profile-apply that carries them; injectable for tests.
 	Runtime RuntimeStager
 	// ControlPlane gives the nuit-cloud-control-plane profile the secrets it needs (never through the task).
@@ -348,6 +353,9 @@ func (r Runner) profile(ctx context.Context, task *taskverify.Task) client.Repor
 		}
 		defer cleanup()
 		env, scrub = append(env, inEnv...), inScrub
+	}
+	if apply {
+		env = append(env, r.routesEnvironment(ctx, env)...)
 	}
 	res, exit, err := r.Profiles.Run(ctx, name, apply, env...)
 	if err != nil {
@@ -682,6 +690,45 @@ func (r Runner) scan(ctx context.Context, task *taskverify.Task) client.Report {
 		return client.Report{Status: "failed", ExitCode: &one, Output: err.Error()}
 	}
 	return client.Report{Status: "done", ExitCode: &zero, Output: fmt.Sprintf("scanned %d addresses from %s (%s): %d answered", res.Scanned, res.From, res.Method, len(res.Answered)), Result: res}
+}
+
+// routeRe is one route a network feature's proof may take (client.ProofRoutes): by name, by the name at an address (curl --resolve), or by a
+// fallback address (curl --connect-to). Only these characters reach the shell.
+var routeRe = regexp.MustCompile(`^(name|resolve=([A-Za-z0-9.-]{1,253}):[0-9]{1,5}:[0-9]{1,3}(\.[0-9]{1,3}){3}|connect-to=([A-Za-z0-9.-]{1,253}):[0-9]{1,5}:[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5})$`)
+
+// maxRoutes bounds NCS_PLATFORM_ROUTES: a name route (or up to four addresses for it) and up to four fallbacks.
+const maxRoutes = 8
+
+// routesEnvironment is NCS_PLATFORM_ROUTES for a profile apply whose feature proves it can still reach the platform (one that is given
+// NCS_PLATFORM_URL): the routes, space-separated, each checked again here, and only for the platform's own host. Nothing is added when the
+// agent knows no routes (PlatformRoutes unset), so the feature looks the name up as before; an empty value means no route works now.
+func (r Runner) routesEnvironment(ctx context.Context, env []string) []string {
+	if r.PlatformRoutes == nil {
+		return nil
+	}
+	proves := false
+	for _, e := range env {
+		proves = proves || strings.HasPrefix(e, "NCS_PLATFORM_URL=")
+	}
+	if !proves {
+		return nil
+	}
+	host := ""
+	if u, err := url.Parse(r.PlatformURL); err == nil {
+		host = strings.ToLower(u.Hostname())
+	}
+	var kept []string
+	for _, route := range r.PlatformRoutes(ctx) {
+		m := routeRe.FindStringSubmatch(route)
+		if m == nil || len(kept) >= maxRoutes {
+			continue
+		}
+		if h := m[2] + m[4]; route != "name" && strings.ToLower(h) != host {
+			continue
+		}
+		kept = append(kept, route)
+	}
+	return []string{"NCS_PLATFORM_ROUTES=" + strings.Join(kept, " ")}
 }
 
 // managementEnvironment turns the signed management network (`network` of the nuit-cloud-address profile) into what the ncs_address

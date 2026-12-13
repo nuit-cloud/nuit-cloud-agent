@@ -207,3 +207,41 @@ func TestRetiringAKeyNeverRemovesTheSigningKeyOrTheLastOne(t *testing.T) {
 		t.Errorf("the last key was removed: %v", ids)
 	}
 }
+
+func TestTheControlPlaneResolversAreKeptAndWrittenOnlyWhenTheyChange(t *testing.T) {
+	dir := t.TempDir()
+	s := enrolled(dir)
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetResolvers([]string{"10.10.10.140:53", "10.10.10.141:53"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+	if !strings.Contains(string(raw), `"controlPlaneResolvers"`) {
+		t.Errorf("not saved under controlPlaneResolvers: %s", raw)
+	}
+	got, err := Load(dir)
+	if err != nil || strings.Join(got.ResolverList(), ",") != "10.10.10.140:53,10.10.10.141:53" {
+		t.Fatalf("round trip: %v %v", got.ResolverList(), err)
+	}
+	// the same list again writes nothing (the file is left as it was)
+	os.Chmod(filepath.Join(dir, "state.json"), 0o400)
+	defer os.Chmod(filepath.Join(dir, "state.json"), 0o600)
+	before, _ := os.Stat(filepath.Join(dir, "state.json"))
+	if err := got.SetResolvers([]string{"10.10.10.140:53", "10.10.10.141:53"}); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(filepath.Join(dir, "state.json"))
+	if !after.ModTime().Equal(before.ModTime()) || after.Mode() != before.Mode() {
+		t.Error("an unchanged list was written again")
+	}
+	// an empty list clears them, and a state without any has no key at all (as an older agent wrote it)
+	if err := got.SetResolvers(nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(filepath.Join(dir, "state.json"))
+	if strings.Contains(string(raw), "controlPlaneResolvers") {
+		t.Errorf("cleared list still written: %s", raw)
+	}
+}

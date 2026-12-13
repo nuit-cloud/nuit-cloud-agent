@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cpresolver"
 )
 
 const (
@@ -41,12 +43,17 @@ var (
 		}
 		return ips, err
 	}
+	// lookupVia looks a name up through the given servers only (a target's `servers`: the control plane resolver).
+	lookupVia = cpresolver.Lookup
 )
 
 // Target is one validated endpoint.
 type Target struct {
 	ID, Kind, Host, Path, SNI string
 	Port                      int
+	// Servers, when set (dns and https only), are the resolvers the host is looked up through instead of the machine's own: the control plane
+	// resolver, `a.b.c.d:port` (nuit-cloud/nuit-cloud#260).
+	Servers []string
 }
 
 // Result is one endpoint's answer. The JSON shape is the task's result.
@@ -102,7 +109,7 @@ func validateTarget(m map[string]any) (Target, error) {
 	var t Target
 	for k := range m {
 		switch k {
-		case "id", "kind", "host", "port", "path", "sni":
+		case "id", "kind", "host", "port", "path", "sni", "servers":
 		default:
 			return t, errors.New("unknown key")
 		}
@@ -150,7 +157,29 @@ func validateTarget(m map[string]any) (Target, error) {
 		}
 		t.SNI = s
 	}
+	if v, has := m["servers"]; has {
+		list, isList := v.([]any)
+		if t.Kind == "tcp" || !isList || len(list) > cpresolver.Max {
+			return t, fmt.Errorf("servers is only for dns and https: a list of at most %d resolvers a.b.c.d:port", cpresolver.Max)
+		}
+		for _, raw := range list {
+			s, isStr := raw.(string)
+			if !isStr || !validServer(s) {
+				return t, errors.New("each of servers must be a private IPv4 address and port, a.b.c.d:port")
+			}
+			t.Servers = append(t.Servers, s)
+		}
+	}
 	return t, nil
+}
+
+func validServer(s string) bool {
+	if allowLoopback {
+		if host, _, err := net.SplitHostPort(s); err == nil && host == "127.0.0.1" {
+			return true
+		}
+	}
+	return cpresolver.ValidAddress(s)
 }
 
 func validHost(h string) bool {
@@ -216,7 +245,11 @@ func check(ctx context.Context, t Target, version string) Result {
 		c.Close()
 		return Result{OK: true, Detail: "connected"}
 	case "dns":
-		ips, err := lookupIP(ctx, t.Host)
+		lookup := lookupIP
+		if len(t.Servers) > 0 {
+			lookup = func(ctx context.Context, host string) ([]net.IP, error) { return lookupVia(ctx, t.Servers, host) }
+		}
+		ips, err := lookup(ctx, t.Host)
 		if err != nil || len(ips) == 0 {
 			if err != nil && isTimeout(err) {
 				return Result{Detail: "timeout"}
@@ -252,7 +285,19 @@ func checkHTTPS(ctx context.Context, t Target, version string) Result {
 		DisableKeepAlives:  true,
 		DisableCompression: true,
 		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			raw, err := dialContext(ctx, "tcp", addr)
+			dialAddr := addr
+			if len(t.Servers) > 0 && net.ParseIP(t.Host) == nil {
+				// the name through the given resolvers only; the request (and the certificate) is still for the name
+				ips, err := lookupVia(ctx, t.Servers, t.Host)
+				if err != nil || len(ips) == 0 {
+					if err != nil && isTimeout(err) {
+						return nil, &classError{"timeout"}
+					}
+					return nil, &classError{"dns-failed"}
+				}
+				dialAddr = net.JoinHostPort(ips[0].String(), fmt.Sprint(t.Port))
+			}
+			raw, err := dialContext(ctx, "tcp", dialAddr)
 			if err != nil {
 				return nil, &classError{classify(err)}
 			}

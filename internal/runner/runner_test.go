@@ -960,3 +960,46 @@ func TestTheResolversReachTheScriptsAsEnvironmentAndOnlyAsAddresses(t *testing.T
 		}
 	}
 }
+
+// The network features' proofs reach the platform the way the agent does (nuit-cloud/nuit-cloud#260): the routes are asked for just before an
+// apply that proves itself, checked again, and only routes for the platform's own host, in a closed character set, reach the script.
+func TestTheRoutesToThePlatformReachANetworkApplyAndNothingElse(t *testing.T) {
+	asked := 0
+	routes := []string{
+		"resolve=agent.example:443:10.32.0.254",
+		"connect-to=agent.example:443:10.10.10.140:8443",
+		"connect-to=other.example:443:10.10.10.141:8443",      // another host: dropped
+		"resolve=agent.example:443:10.32.0.254;reboot",        // shell characters: dropped
+		"connect-to=agent.example:443:10.10.10.140:8443 name", // two in one: dropped
+		"name",
+	}
+	f := &fakeProfiles{res: profiles.Result{Features: []profiles.Feature{{Name: "ncs_address", Status: "applied"}}}}
+	r := withProfiles(f)
+	r.PlatformURL = "https://agent.example"
+	r.PlatformRoutes = func(context.Context) []string { asked++; return routes }
+	task := &taskverify.Task{Name: "profile-apply", TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-cloud-address", "network": map[string]any{"managementAddress": "10.10.10.162"}}}
+	if rep := r.Run(context.Background(), task); rep.Status != "done" || strings.Join(f.env, "|") != "NCS_MANAGEMENT_ADDRESS=10.10.10.162|NCS_PLATFORM_URL=https://agent.example|NCS_PLATFORM_ROUTES=resolve=agent.example:443:10.32.0.254 connect-to=agent.example:443:10.10.10.140:8443 name" {
+		t.Errorf("%+v env=%v", rep, f.env)
+	}
+	// no route works now: the variable is there and empty, so the script proves nothing by the machine's own resolvers
+	routes = []string{}
+	if rep := r.Run(context.Background(), task); rep.Status != "done" || f.env[len(f.env)-1] != "NCS_PLATFORM_ROUTES=" {
+		t.Errorf("%+v env=%v", rep, f.env)
+	}
+	// a check, and an apply that proves nothing, ask for no routes
+	asked = 0
+	check := &taskverify.Task{Name: "profile-check", TimeoutSeconds: 30, Params: task.Params}
+	if rep := r.Run(context.Background(), check); rep.Status != "done" || asked != 0 || strings.Contains(strings.Join(f.env, "|"), "NCS_PLATFORM_ROUTES") {
+		t.Errorf("check: %+v asked=%d env=%v", rep, asked, f.env)
+	}
+	plain := &taskverify.Task{Name: "profile-apply", TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-cloud-server"}}
+	if rep := r.Run(context.Background(), plain); asked != 0 || strings.Contains(strings.Join(f.env, "|"), "NCS_PLATFORM_ROUTES") {
+		t.Errorf("plain apply: %+v asked=%d env=%v", rep, asked, f.env)
+	}
+	// the wireless switch-off proves itself too
+	wired := &taskverify.Task{Name: "profile-apply", TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-cloud-wired"}}
+	routes = []string{"name"}
+	if rep := r.Run(context.Background(), wired); asked != 1 || strings.Join(f.env, "|") != "NCS_PLATFORM_URL=https://agent.example|NCS_PLATFORM_ROUTES=name" {
+		t.Errorf("wired: %+v asked=%d env=%v", rep, asked, f.env)
+	}
+}

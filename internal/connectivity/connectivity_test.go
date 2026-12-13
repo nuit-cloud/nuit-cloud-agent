@@ -14,6 +14,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cpresolver"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/cpresolver/fakedns"
 )
 
 func local(t *testing.T) {
@@ -421,5 +424,89 @@ func TestAnInvalidTargetRefusesTheWholeTaskBeforeAnythingIsDialed(t *testing.T) 
 	}
 	if dialed {
 		t.Error("something was dialed")
+	}
+}
+
+// A target's servers (nuit-cloud/nuit-cloud#260): the host is looked up through them, never the machine's own resolvers.
+func TestServersAreAcceptedOnlyOnDNSAndHTTPSAndOnlyAsPrivateAddresses(t *testing.T) {
+	for _, kind := range []string{"dns", "https"} {
+		ts, err := Validate(map[string]any{"targets": []any{tgt("a", kind, "agent.ops.example", map[string]any{"servers": []any{"10.10.10.140:53", "192.168.1.2:5353"}})}})
+		if err != nil || strings.Join(ts[0].Servers, ",") != "10.10.10.140:53,192.168.1.2:5353" {
+			t.Errorf("%s: %v %v", kind, ts, err)
+		}
+	}
+	if ts, err := Validate(map[string]any{"targets": []any{tgt("a", "dns", "agent.ops.example", nil)}}); err != nil || ts[0].Servers != nil {
+		t.Errorf("no servers: %v %v", ts, err)
+	}
+	for name, servers := range map[string]any{
+		"public":     []any{"8.8.8.8:53"},
+		"loopback":   []any{"127.0.0.1:53"},
+		"no port":    []any{"10.0.0.1"},
+		"a name":     []any{"resolver.example:53"},
+		"shell":      []any{"10.0.0.1:53;reboot"},
+		"not a list": "10.0.0.1:53",
+		"a number":   []any{float64(53)},
+		"five":       []any{"10.0.0.1:53", "10.0.0.2:53", "10.0.0.3:53", "10.0.0.4:53", "10.0.0.5:53"},
+	} {
+		if _, err := Validate(map[string]any{"targets": []any{tgt("a", "dns", "agent.ops.example", map[string]any{"servers": servers})}}); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := Validate(map[string]any{"targets": []any{tgt("a", "tcp", "10.0.0.1", map[string]any{"port": float64(53), "servers": []any{"10.0.0.1:53"}})}}); err == nil {
+		t.Error("servers on a tcp target accepted")
+	}
+}
+
+func fastResolvers(t *testing.T) {
+	t.Helper()
+	old := cpresolver.PerServer
+	cpresolver.PerServer = 300 * time.Millisecond
+	t.Cleanup(func() { cpresolver.PerServer = old })
+}
+
+func TestDNSWithServersAsksThemAndNotTheMachine(t *testing.T) {
+	local(t)
+	fastResolvers(t)
+	old := lookupIP
+	t.Cleanup(func() { lookupIP = old })
+	machineAsked := false
+	lookupIP = func(context.Context, string) ([]net.IP, error) {
+		machineAsked = true
+		return []net.IP{net.ParseIP("192.0.2.1")}, nil
+	}
+	dns := fakedns.Start(t, map[string]string{"agent.ops.example": "10.32.0.254"})
+	if r := one(t, Target{ID: "a", Kind: "dns", Host: "agent.ops.example", Servers: []string{dns.Addr}}); !r.OK || r.Detail != "resolved 10.32.0.254" || machineAsked {
+		t.Errorf("%+v machine asked %v", r, machineAsked)
+	}
+	if r := one(t, Target{ID: "a", Kind: "dns", Host: "unknown.example", Servers: []string{dns.Addr}}); r.OK || r.Detail != "dns-failed" || machineAsked {
+		t.Errorf("%+v machine asked %v", r, machineAsked)
+	}
+	if r := one(t, Target{ID: "a", Kind: "dns", Host: "agent.ops.example"}); !r.OK || r.Detail != "resolved 192.0.2.1" || !machineAsked {
+		t.Errorf("no servers: %+v", r)
+	}
+}
+
+func TestHTTPSWithServersConnectsWhereTheyPointAndVerifiesTheName(t *testing.T) {
+	local(t)
+	fastResolvers(t)
+	s := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer s.Close()
+	trust(t, s)
+	port := portOf(t, s.Listener.Addr().String())
+	dns := fakedns.Start(t, map[string]string{"example.com": "127.0.0.1", "other.invalid": "127.0.0.1"})
+	// the test certificate is for example.com: found through the resolver, reached, verified against the name
+	if r := one(t, Target{ID: "a", Kind: "https", Host: "example.com", Port: port, Path: "/", Servers: []string{dns.Addr}}); !r.OK || r.Detail != "HTTP 200" {
+		t.Errorf("%+v", r)
+	}
+	// a name the certificate is not for is still refused, wherever the resolver points
+	if r := one(t, Target{ID: "a", Kind: "https", Host: "other.invalid", Port: port, Path: "/", Servers: []string{dns.Addr}}); r.OK || r.Detail != "tls-verify-failed" {
+		t.Errorf("%+v", r)
+	}
+	// a resolver that does not know the name, or does not answer
+	if r := one(t, Target{ID: "a", Kind: "https", Host: "unknown.example", Port: port, Path: "/", Servers: []string{dns.Addr}}); r.OK || r.Detail != "dns-failed" {
+		t.Errorf("%+v", r)
+	}
+	if r := one(t, Target{ID: "a", Kind: "https", Host: "example.com", Port: port, Path: "/", Servers: []string{fakedns.Silent(t)}}); r.OK || (r.Detail != "dns-failed" && r.Detail != "timeout") {
+		t.Errorf("%+v", r)
 	}
 }

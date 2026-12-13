@@ -42,7 +42,9 @@ type fakePlatform struct {
 	mu      sync.Mutex
 	offer   []taskverify.Envelope
 	checkIn error
-	failFor map[string]error // task id -> error for ReportTask
+	// resolvers is the check-in's controlPlaneResolvers (nil: the field is absent).
+	resolvers *[]string
+	failFor   map[string]error // task id -> error for ReportTask
 	// tooLargeWhenResult makes the platform answer 413 to any report that carries findings.
 	tooLargeWhenResult bool
 	reports            []reported
@@ -58,7 +60,7 @@ func (p *fakePlatform) CheckIn(context.Context) (*client.CheckInResponse, error)
 	if p.checkIn != nil {
 		return nil, p.checkIn
 	}
-	return &client.CheckInResponse{PollIntervalSeconds: 30, Tasks: p.offer, Trust: p.trust, MachineTaskRuns: p.runs}, nil
+	return &client.CheckInResponse{PollIntervalSeconds: 30, Tasks: p.offer, Trust: p.trust, MachineTaskRuns: p.runs, ControlPlaneResolvers: p.resolvers}, nil
 }
 
 func (p *fakePlatform) ReportMachineTaskRun(_ context.Context, r client.RunReport) error {
@@ -529,6 +531,29 @@ func TestFallbackAddressesFromTheCheckInAreHandedOnAndAnEmptyListClears(t *testi
 		t.Fatalf("an answer without the field must leave the list alone: %v", got)
 	}
 	_ = p
+}
+
+func TestControlPlaneResolversFromTheCheckInAreHandedOnOnlyWhenTheAnswerHasThem(t *testing.T) {
+	l, p, _, _ := setup(t)
+	var got [][]string
+	l.ResolverSink = func(list []string) { got = append(got, list) }
+	if _, err := l.Once(context.Background()); err != nil { // an older platform: no field, nothing is said
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("an answer without the field must leave the list alone: %v", got)
+	}
+	p.resolvers = &[]string{"10.10.10.140:53"}
+	if _, err := l.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.resolvers = &[]string{}
+	if _, err := l.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || len(got[0]) != 1 || got[0][0] != "10.10.10.140:53" || len(got[1]) != 0 {
+		t.Errorf("got %v", got)
+	}
 }
 
 func TestAMachineWhoseClockIsAheadRefusesTasksAsExpiredUntilItJudgesByThePlatformsTime(t *testing.T) {

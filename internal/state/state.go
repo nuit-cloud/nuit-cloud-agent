@@ -34,6 +34,9 @@ type State struct {
 	Seen map[string]time.Time `json:"seen"`
 	// Fallbacks are fixed addresses (`host:port`) to connect to when the platform's name does not work; the platform names them.
 	Fallbacks []string `json:"fallbacks,omitempty"`
+	// Resolvers are the control plane resolver's addresses (`a.b.c.d:port`) the platform's name is looked up through, never the machine's own
+	// resolvers (nuit-cloud/nuit-cloud#260); given at enrolment (--resolver) or named by the platform. None: the name is looked up as before.
+	Resolvers []string `json:"controlPlaneResolvers,omitempty"`
 	// PendingUpdate is set while a freshly installed version has not yet proved itself by checking in (see package update).
 	PendingUpdate *PendingUpdate `json:"pendingUpdate,omitempty"`
 
@@ -248,17 +251,41 @@ func (s *State) RetireKey(id, signedBy string) (bool, error) {
 func (s *State) SetFallbacks(list []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(list) == len(s.Fallbacks) {
-		same := true
-		for i := range list {
-			same = same && list[i] == s.Fallbacks[i]
-		}
-		if same {
-			return nil
-		}
+	if sameList(list, s.Fallbacks) {
+		return nil
 	}
 	s.Fallbacks = append([]string(nil), list...)
 	return s.saveLocked()
+}
+
+// SetResolvers remembers the control plane resolver's addresses, and writes the state only if they changed.
+func (s *State) SetResolvers(list []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sameList(list, s.Resolvers) {
+		return nil
+	}
+	s.Resolvers = append([]string(nil), list...)
+	return s.saveLocked()
+}
+
+// ResolverList returns a copy of the control plane resolver's addresses.
+func (s *State) ResolverList() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.Resolvers...)
+}
+
+func sameList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Pending returns a copy of the pending update, or nil.
