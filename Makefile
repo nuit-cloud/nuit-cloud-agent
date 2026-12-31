@@ -31,3 +31,8 @@ test-bootstrap:
 .PHONY: test-networkmanager
 test-networkmanager:
 	sh internal/profiles/test-networkmanager.sh
+
+# ncs_no_root with Debian's real sudo, visudo, gpasswd and polkit rules, in a throwaway container (skipped without Docker; not part of `make test`).
+.PHONY: test-no-root
+test-no-root:
+	sh internal/profiles/test-no-root.sh

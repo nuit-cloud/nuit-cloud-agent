@@ -961,6 +961,31 @@ func TestTheResolversReachTheScriptsAsEnvironmentAndOnlyAsAddresses(t *testing.T
 	}
 }
 
+// Closing the login's ways to root cannot be undone, so it never runs without the address the machine must already have for good
+// (nuit-cloud/nuit-cloud#134).
+func TestTheNoRootProfileRunsOnlyWithTheManagementNetwork(t *testing.T) {
+	f := &fakeProfiles{res: profiles.Result{Features: []profiles.Feature{{Name: "ncs_no_root", Status: "applied"}}}}
+	r := withProfiles(f)
+	r.PlatformURL = "https://agent.example"
+	for _, kind := range []string{"profile-check", "profile-apply"} {
+		for _, network := range []any{nil, "10.30.0.11", map[string]any{}, map[string]any{"managementAddress": "10.30.0.11; rm"}, map[string]any{"managementAddress": "10.30.0.11", "vlanId": float64(30)}} {
+			f.env = nil
+			params := map[string]any{"profile": "nuit-cloud-no-root"}
+			if network != nil {
+				params["network"] = network
+			}
+			if rep := r.Run(context.Background(), &taskverify.Task{Name: kind, TimeoutSeconds: 30, Params: params}); rep.Status != "failed" || f.env != nil {
+				t.Errorf("%s with network %v was accepted: %+v env=%v", kind, network, rep, f.env)
+			}
+		}
+	}
+	full := map[string]any{"managementAddress": "10.30.0.11", "vlanId": float64(30), "prefix": float64(24), "gateway": "10.30.0.1"}
+	rep := r.Run(context.Background(), &taskverify.Task{Name: "profile-check", TimeoutSeconds: 30, Params: map[string]any{"profile": "nuit-cloud-no-root", "network": full}})
+	if got := strings.Join(f.env, "|"); rep.Status != "done" || got != "NCS_MANAGEMENT_ADDRESS=10.30.0.11|NCS_PLATFORM_URL=https://agent.example|NCS_MANAGEMENT_VLAN=30|NCS_MANAGEMENT_PREFIX=24|NCS_MANAGEMENT_GATEWAY=10.30.0.1" {
+		t.Errorf("%+v env=%v", rep, f.env)
+	}
+}
+
 // The network features' proofs reach the platform the way the agent does (nuit-cloud/nuit-cloud#260): the routes are asked for just before an
 // apply that proves itself, checked again, and only routes for the platform's own host, in a closed character set, reach the script.
 func TestTheRoutesToThePlatformReachANetworkApplyAndNothingElse(t *testing.T) {

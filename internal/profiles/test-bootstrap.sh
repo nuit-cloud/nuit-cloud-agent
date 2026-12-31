@@ -3126,4 +3126,99 @@ grep -q 'MANUAL  ncs_platform_docker' "$tmp/out" && [ ! -s "$CALLS" ] && [ "$bef
 unset PSD_MEM
 for c in $PSD_STUBS; do [ ! -e "$tmp/$c.orig24" ] || cp -p "$tmp/$c.orig24" "$tmp/bin/$c"; done
 export ROOT="$OLDROOT24"
+# 25. ncs_no_root (nuit-cloud-no-root, nuit-cloud/nuit-cloud#134): the platform's login loses every way to root, only on a Control Plane
+#     Server that is fully set up and has restarted since; each condition alone missing refuses and changes nothing
+OLDROOT25="$ROOT"; export ROOT="$tmp/noroot"
+export NCS_CP_CONFIG_DIR="$ROOT/etc/nuit-cloud/control-plane"
+stub id 'case "$*" in
+  nuitcloud) [ ! -e "$STATE/nouser" ];; "-u nuitcloud") echo 1000;; "-gn nuitcloud") cat "$STATE/nr-primary";;
+  "-nG nuitcloud") cat "$STATE/nr-groups";; *) /usr/bin/id "$@";; esac'
+stub getent 'case "$*" in "passwd nuitcloud") echo "nuitcloud:x:1000:1000::$ROOT/home/nuitcloud:/bin/bash";;
+  "group sudo") echo "sudo:x:27:";; "group netdev") echo "netdev:x:102:";; "group adm") echo "adm:x:4:";; "group nuitcloud") echo "nuitcloud:x:1000:";; *) exit 2;; esac'
+stub stat 'case "$1 $2" in "-c %Y") /usr/bin/stat -c %Y "$3" 2>/dev/null || /usr/bin/stat -f %m "$3";; *) /usr/bin/stat "$@";; esac'
+stub gpasswd 'echo "gpasswd $*" >>"$CALLS"; [ ! -e "$STATE/nr-gpasswd-fails" ] || exit 1
+g=""; for x in $(cat "$STATE/nr-groups"); do [ "$x" = "$3" ] || g="$g $x"; done; echo "${g# }" >"$STATE/nr-groups"'
+stub sudo 'if [ -e "$STATE/nr-sudo-still" ] || grep -qw sudo "$STATE/nr-groups" || [ -e "$ROOT/etc/sudoers.d/90-cloud-init-users" ]; then echo "User nuitcloud may run the following commands on pi:"; echo "    (ALL : ALL) ALL"; else echo "User nuitcloud is not allowed to run sudo on pi."; fi'
+stub visudo '[ ! -e "$STATE/nr-visudo-bad" ] && { [ ! -e "$STATE/nr-visudo-needs-ci" ] || [ -e "$ROOT/etc/sudoers.d/90-cloud-init-users" ]; }'
+stub loginctl 'echo "loginctl $*" >>"$CALLS"; rm -rf "$ROOT/proc/4242"'
+stub nft '[ ! -e "$STATE/nr-no-table" ]'
+stub sshd 'echo "permitrootlogin $(cat "$STATE/nr-rootlogin")"; echo "passwordauthentication $(cat "$STATE/nr-passwords")"; [ ! -e "$STATE/nr-allowgroups" ] || echo "allowgroups sudo"'
+stub ip 'case "$*" in "-4 route show default") echo "default via 10.30.0.1 dev eth0";; "-4 -o addr show dev eth0"*) echo "2: eth0    inet 10.30.0.11/24 brd 10.30.0.255 scope global eth0";; esac'
+nr_put() { mkdir -p "$(dirname "$ROOT$1")"; printf '%b' "$2" >"$ROOT$1"; }
+nr_net() {
+  rm -rf "$ROOT" "$STATE"/nr-* "$STATE/nouser" "$STATE/active-NetworkManager"; mkdir -p "$ROOT/sys/class/net/eth0" "$ROOT/etc/cloud" "$NCS_CP_CONFIG_DIR" "$ROOT/home/nuitcloud/.ssh"
+  echo up >"$ROOT/sys/class/net/eth0/operstate"
+  echo "nuitcloud adm sudo netdev gpio" >"$STATE/nr-groups"; echo nuitcloud >"$STATE/nr-primary"; echo no >"$STATE/nr-rootlogin"; echo no >"$STATE/nr-passwords"
+  for u in nuit-cloud-cp-scheduler.service nginx.service nuit-cloud-agent.service nuit-cloud-firewall; do touch "$STATE/active-$u" "$STATE/enabled-$u"; done
+  echo r1 >"$NCS_CP_CONFIG_DIR/applied-scheduler"; echo r1 >"$NCS_CP_CONFIG_DIR/applied-tls-front"
+  nr_put /etc/systemd/system/nuit-cloud-cp-scheduler.service unit; nr_put /etc/network/interfaces.d/nuit-cloud-address 'iface eth0 inet static\n    address 10.30.0.11/24\n'
+  nr_put /etc/nuit-cloud/firewall.nft 'table\n'; nr_put /var/lib/nuit-cloud-agent/state.json '{"machineId":"m","credential":"nca_NEVERPRINTED"}'
+  nr_put /home/nuitcloud/.ssh/authorized_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc nuit-cloud:platform\n'
+  nr_put /etc/shadow 'root:!:20000:0:99999:7:::\nnuitcloud:$y$x:20000:0:99999:7:::\n'; nr_put /etc/gshadow 'sudo:*::nuitcloud\nnetdev:!::nuitcloud\n'
+  nr_put /etc/sudoers 'Defaults env_reset\nroot ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n'
+  nr_put /etc/sudoers.d/010_at-export 'Defaults env_keep += "NO_AT_BRIDGE"\n'
+  nr_put /etc/sudoers.d/90-cloud-init-users '# Created by cloud-init v. 25.2\n\n# User rules for nuitcloud\nnuitcloud ALL=(ALL) NOPASSWD:ALL\n'
+  nr_put /usr/share/polkit-1/rules.d/50-default.rules 'polkit.addAdminRule(function(action, subject) {\n    return ["unix-group:sudo"];\n});\n'
+  nr_put /usr/share/polkit-1/rules.d/nm.rules 'if (subject.local && (subject.isInGroup ("sudo") || subject.isInGroup ("netdev"))) {\n'
+  nr_put /proc/4242/status 'Pid:\t4242\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t4 27 102 1000 \n'
+  nr_put /proc/4243/status 'State:\tZ (zombie)\nPid:\t4243\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t27 \n'
+  nr_put /proc/stat "btime $(( $(date +%s) + 60 ))\n"; : >"$CALLS"
+}
+nr_run() { env NCS_MANAGEMENT_ADDRESS=10.30.0.11 NCS_PLATFORM_URL=https://agent.example sh "$here/bootstrap.sh" nuit-cloud-no-root "$@" >"$tmp/out" 2>&1; }
+nr_snap() { (cd "$ROOT" && find . -type f -exec cksum {} + | sort; cat "$STATE/nr-groups"); }
+
+nr_net; before="$(nr_snap)"; nr_run --check && bad "no root: an account in sudo passed the check"
+grep -q 'DRIFT   ncs_no_root' "$tmp/out" && [ ! -s "$CALLS" ] && [ "$before" = "$(nr_snap)" ] && ok "no root: --check reports the login's ways to root and changes nothing" || { cat "$tmp/out"; bad "no root check"; }
+nr_run || { cat "$tmp/out"; bad "no root apply"; }
+grep -q 'done    ncs_no_root' "$tmp/out" && [ "$(cat "$STATE/nr-groups")" = "nuitcloud adm gpio" ] && [ ! -e "$ROOT/etc/sudoers.d/90-cloud-init-users" ] && [ -e "$ROOT/etc/sudoers.d/010_at-export" ] \
+  && [ -s "$ROOT/etc/cloud/cloud-init.disabled" ] && [ "$(tail -n 1 "$CALLS")" = "loginctl terminate-user nuitcloud" ] && grep -q AAAA "$ROOT/home/nuitcloud/.ssh/authorized_keys" && ! grep -q NEVERPRINTED "$tmp/out" \
+  && ok "no root: sudo and netdev left, cloud-init's rule and first boot gone, its sessions ended last, the key and other groups kept" || { cat "$tmp/out" "$CALLS"; bad "no root result"; }
+: >"$CALLS"; before="$(nr_snap)"; nr_run && nr_run --check && [ ! -s "$CALLS" ] && [ "$before" = "$(nr_snap)" ] && ok "no root: a second run is a no-op and --check is clean" || { cat "$tmp/out"; bad "no root idempotent"; }
+
+# nr_refuses <what> <text in the output> <command that breaks one condition>
+nr_refuses() {
+  nr_net; eval "$3"; before="$(nr_snap)"
+  nr_run && { cat "$tmp/out"; bad "no root: applied with $1"; }
+  grep -q 'MANUAL  ncs_no_root' "$tmp/out" && grep -q -- "$2" "$tmp/out" && [ "$(grep -c '^  - ' "$tmp/out")" = 1 ] && [ ! -s "$CALLS" ] && [ "$before" = "$(nr_snap)" ] || { cat "$tmp/out" "$CALLS"; bad "no root: $1 was not refused cleanly"; }
+}
+nr_refuses "no services" "none of the platform's own services" 'rm -f "$NCS_CP_CONFIG_DIR"/applied-* "$ROOT/etc/systemd/system/nuit-cloud-cp-scheduler.service"'
+nr_refuses "a stopped service" "the scheduler service is not running" 'rm -f "$STATE/active-nuit-cloud-cp-scheduler.service"'
+nr_refuses "a stopped https front" "the tls-front service is not running" 'rm -f "$STATE/active-nginx.service"'
+nr_refuses "a half set-up service" "started but not finished" 'rm -f "$NCS_CP_CONFIG_DIR/applied-scheduler"'
+nr_refuses "no cable" "no wired connection" 'echo down >"$ROOT/sys/class/net/eth0/operstate"'
+nr_refuses "a DHCP address" "management address (10.30.0.11) permanently" 'rm -f "$ROOT/etc/network/interfaces.d/nuit-cloud-address"'
+nr_refuses "Wi-Fi up" "Wi-Fi is not off" 'mkdir -p "$ROOT/sys/class/net/wlan0/wireless"; echo up >"$ROOT/sys/class/net/wlan0/operstate"'
+for a in address address/management-vlan address/ssh address/firewall; do nr_refuses "$a unconfirmed" "waiting for its confirmation" 'nr_put "/var/lib/nuit-cloud-agent/'"$a"'/armed" ""'; done
+nr_refuses "no firewall" "firewall is not loaded" 'touch "$STATE/nr-no-table"'
+nr_refuses "a firewall not on at boot" "firewall is not loaded, or does not start at boot" 'rm -f "$STATE/enabled-nuit-cloud-firewall"'
+nr_refuses "SSH passwords" "SSH still accepts" 'echo yes >"$STATE/nr-passwords"'
+nr_refuses "root by key over SSH" "SSH still accepts" 'echo prohibit-password >"$STATE/nr-rootlogin"'
+nr_refuses "no key" "no SSH key" ': >"$ROOT/home/nuitcloud/.ssh/authorized_keys"'
+nr_refuses "AllowGroups sudo" "SSH admits nuitcloud by the group sudo" 'touch "$STATE/nr-allowgroups"'
+nr_refuses "a stopped agent" "agent's service is not running" 'rm -f "$STATE/active-nuit-cloud-agent.service"'
+nr_refuses "an unconfirmed agent update" "update of the agent is not confirmed" 'nr_put /var/lib/nuit-cloud-agent/state.json "{\"pendingUpdate\": {\"from\":\"1\"}}"'
+nr_refuses "no enrolment" "not enrolled" 'rm -f "$ROOT/var/lib/nuit-cloud-agent/state.json"'
+nr_refuses "a root password" "root has a password" 'nr_put /etc/shadow "root:\$6\$x:1::::::\n"'
+nr_refuses "no restart since" "has not restarted since it was set up" 'nr_put /proc/stat "btime 1000\n"'
+nr_refuses "invalid sudoers" "not valid as they stand" 'touch "$STATE/nr-visudo-bad"'
+nr_refuses "sudo as the primary group" "primary group" 'echo sudo >"$STATE/nr-primary"'
+nr_refuses "a polkit rule for a kept group" "polkit rules name" 'nr_put /etc/polkit-1/rules.d/10-own.rules "return [\"unix-group:adm\"];\n"'
+nr_refuses "a polkit rule for the account" "polkit rules name" 'nr_put /etc/polkit-1/rules.d/10-own.rules "if (subject.user == \"nuitcloud\") {\n"'
+nr_refuses "a group password" "group password" 'nr_put /etc/gshadow "sudo:\$6\$x::nuitcloud\n"'
+nr_refuses "doas" "doas is configured" 'nr_put /etc/doas.conf "permit nuitcloud\n"'
+ok "no root: each condition alone missing is named, refused, and nothing is changed"
+for rule in 'nuitcloud ALL=(ALL) NOPASSWD: /usr/bin/apt' '#1000 ALL=(ALL) ALL' 'ALL ALL=(ALL) ALL' '%adm ALL=(ALL) ALL' 'bob , nuitcloud ALL = ALL' 'User_Alias OPS = bob, nuitcloud' 'bob, \\\n nuitcloud ALL=ALL'; do
+  nr_refuses "the rule $rule" "other sudoers rules give nuitcloud something: $ROOT/etc/sudoers.d/010_own" "nr_put /etc/sudoers.d/010_own '$rule\n'"
+done
+nr_refuses "cloud-init's file with somebody else in it" "other sudoers rules.*90-cloud-init-users" 'echo "bob ALL=(ALL) ALL" >>"$ROOT/etc/sudoers.d/90-cloud-init-users"'
+ok "no root: a stray sudoers rule for the login, its uid, everyone, a group it keeps or an alias is named and refused"
+nr_net; nr_put /etc/sudoers.d/010_other 'bob ALL=(nuitcloud) ALL\n# nuitcloud ALL=(ALL) ALL\n%sudo ALL=(ALL) NOPASSWD: ALL\n'; nr_run && ok "no root: rules for others, comments and the sudo group's own rule do not hold it back" || { cat "$tmp/out"; bad "no root innocent rules"; }
+
+# what goes wrong after the first change is a failure, never a silent success
+nr_net; touch "$STATE/nr-visudo-needs-ci"; before="$(nr_snap)"; nr_run && bad "no root: sudoers broken by the removal was accepted"
+grep -q 'FAILED  ncs_no_root' "$tmp/out" && grep -q 'was put back' "$tmp/out" && [ "$before" = "$(nr_snap)" ] && ok "no root: cloud-init's rule is put back when sudoers is not valid without it" || { cat "$tmp/out"; bad "no root visudo"; }
+nr_net; touch "$STATE/nr-gpasswd-fails"; nr_run && bad "no root: a group it could not leave was accepted"; grep -q 'FAILED  ncs_no_root' "$tmp/out" || { cat "$tmp/out"; bad "no root gpasswd"; }
+nr_net; touch "$STATE/nr-sudo-still"; nr_run && bad "no root: sudo still allowing the account was accepted"
+grep -q 'FAILED  ncs_no_root' "$tmp/out" && grep -q 'sudo still allows nuitcloud' "$tmp/out" && ok "no root: a group it cannot leave, or sudo still allowing something, fails the step" || { cat "$tmp/out"; bad "no root sudo last word"; }
+unset NCS_CP_CONFIG_DIR; export ROOT="$OLDROOT25"
 echo "all passed"
