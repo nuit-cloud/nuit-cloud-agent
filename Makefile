@@ -25,3 +25,9 @@ clean:
 .PHONY: test-bootstrap
 test-bootstrap:
 	sh internal/profiles/test-bootstrap.sh
+
+# The same features against a real NetworkManager, in throwaway containers (nuit-cloud/nuit-cloud#134). Needs Docker, so it is not part
+# of `make test`; without Docker it says so and passes.
+.PHONY: test-networkmanager
+test-networkmanager:
+	sh internal/profiles/test-networkmanager.sh

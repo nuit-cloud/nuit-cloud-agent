@@ -638,9 +638,133 @@ stub curl '[ ! -e "$STATE/curl-fail" ] && echo "curl $*" >>"$CALLS"'
 mk_net 10.10.10.170; touch "$STATE/arping-dupe"
 addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "a duplicate address was taken"
 grep -q 'FAILED  ncs_address' "$tmp/out" && grep -q 'already answers' "$tmp/out" && ! grep -q 'systemd-run' "$CALLS" && ! grep -q 'ip addr add' "$CALLS" && ok "ncs_address: an address another device answers for is refused before anything is changed" || { cat "$tmp/out"; cat "$CALLS"; bad "address duplicate"; }
-mk_net 10.10.10.170; touch "$STATE/active-NetworkManager"
-addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "NetworkManager ignored"
-grep -q 'MANUAL  ncs_address' "$tmp/out" && grep -q 'NetworkManager manages' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_address: a network managed by NetworkManager is left to a person" || { cat "$tmp/out"; bad "address NM"; }
+mk_net 10.10.10.170; touch "$STATE/active-systemd-networkd"
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "systemd-networkd ignored"
+grep -q 'MANUAL  ncs_address' "$tmp/out" && grep -q 'systemd-networkd manages' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_address: a network managed by systemd-networkd is left to a person" || { cat "$tmp/out"; bad "address networkd"; }
+rm -f "$STATE/active-systemd-networkd"
+# 9n. ncs_address where NetworkManager runs the network (nuit-cloud/nuit-cloud#134). The nmcli stub keeps each profile in $STATE/nm/<uuid>
+# (one <property>=<value> per line) and what is active in $STATE/nm-active (<uuid>:<interface>), and does to the ip stub's state what
+# NetworkManager does to the kernel's. That it is what a real one does is test-networkmanager.sh's to show.
+cat >"$tmp/bin/nmcli" <<'NMSTUB'
+#!/bin/sh
+N="$STATE/nm"; A="$STATE/nm-active"; touch "$A"
+get() { sed -n "s/^$2=//p" "$N/$1" | tail -n 1; }
+put() { grep -v "^$2=" "$N/$1" >"$STATE/nm-new" || true; echo "$2=$3" >>"$STATE/nm-new"; mv "$STATE/nm-new" "$N/$1"; }
+key() { case "$1" in type) echo connection.type ;; con-name) echo connection.id ;; ifname) echo connection.interface-name ;; dev) echo vlan.parent ;; id) echo vlan.id ;; autoconnect) echo connection.autoconnect ;; *) echo "$1" ;; esac; }
+props() { u="$1"; shift; while [ $# -gt 1 ]; do v="$2"; [ "$1" != type ] || [ "$v" != ethernet ] || v=802-3-ethernet; put "$u" "$(key "$1")" "$v"; shift 2; done; }
+no_addr() { grep -v "^$1 " "$STATE/ip-addrs" >"$STATE/a.new" || true; mv "$STATE/a.new" "$STATE/ip-addrs"; }
+[ "$1" != -w ] || shift 2
+case "$*" in
+  "-g UUID,DEVICE connection show --active") cat "$A" ;;
+  "-g UUID connection show --active") cut -d: -f1 "$A" ;;
+  "-g UUID,NAME connection show") for u in $(ls "$N"); do echo "$u:$(get "$u" connection.id)"; done ;;
+  "-g UUID,TYPE connection show") for u in $(ls "$N"); do echo "$u:$(get "$u" connection.type)"; done ;;
+  "-g TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,NAME connection show") for u in $(ls "$N"); do p="$(get "$u" connection.autoconnect-priority)"; echo "$(get "$u" connection.type):$(get "$u" connection.autoconnect):${p:-0}:$(get "$u" connection.id)"; done ;;
+  "-g IP4.DNS device show "*) echo "10.20.0.22 | 10.20.0.67" ;;
+  "-g IP4.DOMAIN device show "*) echo "lab.example" ;;
+  "-g "*" connection show uuid "*) v="$(get "$6" "$2")"; [ -n "$v" ] || [ "$2" != connection.autoconnect-priority ] || v=0; echo "$v" ;;
+  "connection add "*)
+    echo "nmcli $*" >>"$CALLS"; [ ! -e "$STATE/nm-add-fail" ] || exit 1
+    n=$(($(cat "$STATE/nm-count" 2>/dev/null || echo 0) + 1)); echo "$n" >"$STATE/nm-count"
+    u="$(printf '00000000-0000-4000-8000-%012d' "$n")"; : >"$N/$u"; shift 2; props "$u" "$@" ;;
+  "connection modify uuid "*) echo "nmcli $*" >>"$CALLS"; u="$4"; shift 4; props "$u" "$@" ;;
+  "connection up uuid "*)
+    echo "nmcli $*" >>"$CALLS"; u="$4"; i="$(get "$u" connection.interface-name)"; i="${i:-eth0}"
+    [ ! -e "$STATE/nm-up-fail" ] || [ "$(get "$u" connection.id)" != "$(cat "$STATE/nm-up-fail")" ] || exit 4
+    grep -v ":$i\$" "$A" >"$A.new" || true; echo "$u:$i" >>"$A.new"; mv "$A.new" "$A"
+    [ "$(get "$u" connection.type)" != vlan ] || grep -qx "$i" "$STATE/ip-links" || echo "$i" >>"$STATE/ip-links"
+    no_addr "$i"
+    case "$(get "$u" ipv4.method)" in
+      manual) echo "$i $(get "$u" ipv4.addresses)" >>"$STATE/ip-addrs"; echo "default via $(get "$u" ipv4.gateway) dev $i" >"$STATE/ip-route" ;;
+      auto) cat "$STATE/nm-dhcp" >>"$STATE/ip-addrs"; echo "default via 10.10.10.1 dev $i" >"$STATE/ip-route" ;;
+    esac ;;
+  "connection delete uuid "*)
+    echo "nmcli $*" >>"$CALLS"; u="$4"; i="$(sed -n "s/^$u://p" "$A")"
+    if [ -n "$i" ]; then grep -v "^$u:" "$A" >"$A.new" || true; mv "$A.new" "$A"; no_addr "$i"
+      if [ "$(get "$u" connection.type)" = vlan ]; then grep -vx "$i" "$STATE/ip-links" >"$STATE/l.new"; mv "$STATE/l.new" "$STATE/ip-links"; echo "default via 10.10.10.1 dev eth0" >"$STATE/ip-route"; fi; fi
+    cd "$N" && rm -f "./$u"; [ ! -d "$ROOT/etc/netplan" ] || { cd "$ROOT/etc/netplan" && rm -f "./90-NM-$u.yaml"; } ;;
+  "device disconnect "*) echo "nmcli $*" >>"$CALLS"; grep -v ":$3\$" "$A" >"$A.new" || true; mv "$A.new" "$A"; echo down >"$ROOT/sys/class/net/$3/operstate" ;;
+  "general reload")
+    echo "nmcli $*" >>"$CALLS"; [ ! -e "$STATE/nm-reload-dead" ] || exit 0
+    f="$ROOT/etc/NetworkManager/conf.d/90-nuit-cloud-dns.conf"
+    { echo "# Generated by NetworkManager"; echo "search lab.example"; if [ -f "$f" ]; then sed -n 's/^servers=//p' "$f" | tr ',' '\n' | sed 's/^/nameserver /'; else echo "nameserver 10.10.10.1"; fi; } >"$ROOT/etc/resolv.conf" ;;
+  *) echo "nmcli $*" >>"$CALLS" ;;
+esac
+NMSTUB
+chmod +x "$tmp/bin/nmcli"
+OWNP=11111111-1111-4111-8111-111111111111
+nm_clean() { ( cd "$STATE" && rm -rf ./nm ./nm-* && mkdir nm ); touch "$STATE/active-NetworkManager"; }
+nm_net() { # nm_net <current address>: Raspberry Pi OS's way: eth0 by DHCP from the machine's own profile, and no ifupdown files
+  mk_net "$1"; ( cd "$ROOT/etc" && rm -rf ./network ); nm_clean
+  printf 'connection.id=netplan-eth0\nconnection.type=802-3-ethernet\nconnection.autoconnect=yes\nipv4.method=auto\nipv6.method=auto\n' >"$STATE/nm/$OWNP"; cp "$STATE/nm/$OWNP" "$tmp/own"
+  echo "$OWNP:eth0" >"$STATE/nm-active"; echo "eth0 $1/24" >"$STATE/nm-dhcp"
+}
+nm_vrun() { env NCS_MANAGEMENT_VLAN="$2" NCS_MANAGEMENT_PREFIX="$3" NCS_MANAGEMENT_GATEWAY="$4" NCS_MANAGEMENT_ADDRESS="$1" NCS_PLATFORM_URL=https://agent.example sh "$here/bootstrap.sh" nuit-cloud-address ${5:+"$5"}; }
+nm_as_was() { # nm_as_was <address>: DHCP's address by the machine's own profile, which nobody edited, and nothing of the agent's
+  grep -qx "eth0 $1/24" "$STATE/ip-addrs" && [ "$(grep -c '^eth0 ' "$STATE/ip-addrs")" = 1 ] && grep -qx "$OWNP:eth0" "$STATE/nm-active" && cmp -s "$tmp/own" "$STATE/nm/$OWNP" && [ "$(ls "$STATE/nm")" = "$OWNP" ] \
+    && [ "$(cat "$STATE/ip-route")" = "default via 10.10.10.1 dev eth0" ] && ! grep -qx eth0.31 "$STATE/ip-links" && grep -qx 'eth0.5 10.20.0.2/24' "$STATE/ip-addrs"
+}
+nm_line() { grep -n "$1" "$CALLS" | head -n 1 | cut -d: -f1; }
+
+nm_net 10.10.10.170
+addr_run 10.10.10.171 --check >"$tmp/out" 2>&1 && bad "a DHCP address passed the check"
+grep -q 'DRIFT   ncs_address' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_address (NetworkManager): DHCP is drift, and --check changes nothing" || { cat "$tmp/out" "$CALLS"; bad "nm check"; }
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 || { cat "$tmp/out" "$CALLS"; bad "nm apply"; }
+grep -q 'done    ncs_address' "$tmp/out" && grep -q 'connection add type ethernet con-name nuit-cloud-address ifname eth0 autoconnect no .*ipv4.addresses 10.10.10.171/24 ipv4.gateway 10.10.10.1 ipv4.dns 10.20.0.22,10.20.0.67 ipv4.dns-search lab.example' "$CALLS" \
+  && [ "$(nm_line 'arping .*10.10.10.171')" -lt "$(nm_line systemd-run)" ] && [ "$(nm_line systemd-run)" -lt "$(nm_line 'connection add')" ] && [ "$(nm_line 'curl .*--interface 10.10.10.171')" -lt "$(nm_line 'autoconnect yes connection.autoconnect-priority 100')" ] \
+  && grep -q 'systemctl stop nuit-cloud-address-rollback.timer' "$CALLS" && cmp -s "$tmp/own" "$STATE/nm/$OWNP" && [ ! -e "$ROOT/var/lib/nuit-cloud-agent/address/networkmanager/armed" ] \
+  && ok "ncs_address (NetworkManager): timer first, then a profile of its own that starts at boot only once the platform answered; the machine's own is untouched" || { cat "$tmp/out" "$CALLS"; bad "nm apply result"; }
+: >"$CALLS"; addr_run 10.10.10.171 >/dev/null 2>&1 && addr_run 10.10.10.171 --check >/dev/null 2>&1 && [ ! -s "$CALLS" ] && ok "ncs_address (NetworkManager): a second run is a no-op and --check is clean" || { cat "$CALLS"; bad "nm idempotent"; }
+echo 'connection.autoconnect-priority=100' >>"$STATE/nm/$OWNP"
+addr_run 10.10.10.171 --check >/dev/null 2>&1 && bad "a rival of the same priority passed" || ok "ncs_address (NetworkManager): another profile that could start first is drift"
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 && grep -q 'autoconnect-priority 101' "$CALLS" && ok "ncs_address (NetworkManager): the new profile goes above the others' highest priority" || { cat "$tmp/out" "$CALLS"; bad "nm priority"; }
+
+nm_net 10.10.10.170; touch "$STATE/curl-fail"
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm unproved change passed"
+grep -q 'could not be reached from 10.10.10.171, so the old configuration was put back' "$tmp/out" && nm_as_was 10.10.10.170 && ! grep -q 'autoconnect yes' "$CALLS" && ok "ncs_address (NetworkManager): an unproved change is undone and never set to start at boot" || { cat "$tmp/out" "$CALLS"; bad "nm rollback"; }
+nm_net 10.10.10.170; echo nuit-cloud-address >"$STATE/nm-up-fail"
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm failed activation passed"
+grep -q 'could not bring 10.10.10.171 up' "$tmp/out" && nm_as_was 10.10.10.170 && ! grep -q '^curl' "$CALLS" && ok "ncs_address (NetworkManager): a profile that does not come up is undone" || { cat "$tmp/out" "$CALLS"; bad "nm up fail"; }
+nm_net 10.10.10.170; touch "$STATE/nm-add-fail"
+addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm failed add passed"
+nm_as_was 10.10.10.170 && ok "ncs_address (NetworkManager): a profile NetworkManager does not take changes nothing" || { cat "$tmp/out"; bad "nm add fail"; }
+
+# the VLAN the platform names is the network the port already delivers untagged
+nm_net 10.10.10.170; nm_vrun 10.10.10.171 10 24 10.10.10.1 >"$tmp/out" 2>&1 || { cat "$tmp/out" "$CALLS"; bad "nm untagged apply"; }
+! grep -q 'type vlan' "$CALLS" && grep -qx 'eth0 10.10.10.171/24' "$STATE/ip-addrs" && nm_vrun 10.10.10.171 10 24 10.10.10.1 --check >/dev/null 2>&1 && ok "ncs_address (NetworkManager): a port that delivers the VLAN's network untagged gets the address itself, with no VLAN interface" || { cat "$tmp/out" "$CALLS"; bad "nm untagged"; }
+nm_net 10.10.10.170; nm_vrun 10.10.10.171 10 24 10.10.10.254 >"$tmp/out" 2>&1 && bad "nm overlap accepted"
+grep -q 'MANUAL  ncs_address' "$tmp/out" && grep -q 'overlaps' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_address (NetworkManager): the same subnet by another gateway is refused" || { cat "$tmp/out"; bad "nm overlap"; }
+
+# tagged
+nm_net 10.10.10.170; nm_vrun 10.31.0.18 31 24 10.31.0.1 >"$tmp/out" 2>&1 || { cat "$tmp/out" "$CALLS"; bad "nm vlan apply"; }
+grep -q 'connection add type vlan con-name nuit-cloud-address ifname eth0.31 dev eth0 id 31 ipv4.route-metric 50 autoconnect no' "$CALLS" && [ "$(nm_line 'arping .*-I eth0.31 10.31.0.18')" -lt "$(nm_line 'curl .*--interface 10.31.0.18')" ] \
+  && [ "$(nm_line 'curl .*--interface 10.31.0.18')" -lt "$(nm_line 'con-name nuit-cloud-parent')" ] && [ "$(grep -c 'curl .*--interface 10.31.0.18' "$CALLS")" = 2 ] && grep -q 'systemd-run.*--on-active=360s' "$CALLS" \
+  && grep -qx 'eth0.31 10.31.0.18/24' "$STATE/ip-addrs" && ! grep -q '^eth0 ' "$STATE/ip-addrs" && grep -qx 'eth0.5 10.20.0.2/24' "$STATE/ip-addrs" && [ "$(grep -c 'autoconnect yes connection.autoconnect-priority 100' "$CALLS")" = 2 ] && cmp -s "$tmp/own" "$STATE/nm/$OWNP" \
+  && ok "ncs_address (NetworkManager): the VLAN comes up beside the old address, is proved, and proved again once the old address is gone" || { cat "$tmp/out" "$CALLS" "$STATE/ip-addrs"; bad "nm vlan result"; }
+: >"$CALLS"; nm_vrun 10.31.0.18 31 24 10.31.0.1 >/dev/null 2>&1 && nm_vrun 10.31.0.18 31 24 10.31.0.1 --check >/dev/null 2>&1 && [ ! -s "$CALLS" ] && ok "ncs_address (NetworkManager): once on the VLAN a second run is a no-op" || { cat "$CALLS"; bad "nm vlan idempotent"; }
+nm_vrun 10.32.0.18 32 24 10.32.0.1 >"$tmp/out" 2>&1 && bad "nm vlan to vlan"
+grep -q 'MANUAL  ncs_address' "$tmp/out" && grep -q 'from one VLAN to another' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_address (NetworkManager): a move from one VLAN to another is left to a person" || { cat "$tmp/out"; bad "nm vlan to vlan result"; }
+nm_net 10.10.10.170; touch "$STATE/curl-fail"; nm_vrun 10.31.0.18 31 24 10.31.0.1 >"$tmp/out" 2>&1 && bad "nm vlan unproved passed"
+nm_as_was 10.10.10.170 && ok "ncs_address (NetworkManager): an unproved move takes the VLAN away again" || { cat "$tmp/out" "$CALLS"; bad "nm vlan rollback"; }
+nm_net 10.10.10.170; touch "$STATE/gw-silent"; nm_vrun 10.31.0.18 31 24 10.31.0.1 >"$tmp/out" 2>&1 && bad "nm vlan silent gateway passed"
+grep -q 'gateway 10.31.0.1 did not answer on eth0.31' "$tmp/out" && nm_as_was 10.10.10.170 && ok "ncs_address (NetworkManager): a VLAN gateway that does not answer undoes the move" || { cat "$tmp/out"; bad "nm vlan gateway"; }
+nm_net 10.10.10.170; echo nuit-cloud-parent >"$STATE/nm-up-fail"; nm_vrun 10.31.0.18 31 24 10.31.0.1 >"$tmp/out" 2>&1 && bad "nm parent failure passed"
+grep -q 'could not take the old address off eth0' "$tmp/out" && nm_as_was 10.10.10.170 && ok "ncs_address (NetworkManager): when the old address cannot be taken off, all of it is undone" || { cat "$tmp/out" "$CALLS"; bad "nm parent"; }
+
+# refusals: a person's, and nothing is touched
+nm_refused() { grep -q 'MANUAL  ncs_address' "$tmp/out" && grep -q "$1" "$tmp/out" && ! grep -qE 'nmcli|systemd-run|ip addr' "$CALLS" || { cat "$tmp/out" "$CALLS"; bad "nm refusal: $1"; }; }
+nm_net 10.10.10.170; sed 's/802-3-ethernet/802-11-wireless/' "$tmp/own" >"$STATE/nm/$OWNP"; addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm wifi"; nm_refused 'connect a cable first'
+nm_net 10.10.10.170; : >"$STATE/nm-active"; addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm unmanaged"; nm_refused 'but not eth0'
+nm_net 10.10.10.170; echo 'eth0 10.10.10.180/24' >>"$STATE/ip-addrs"; addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm extra address"; nm_refused 'carries other addresses'
+nm_net 10.10.10.170; addr_run 10.10.11.5 >"$tmp/out" 2>&1 && bad "nm other subnet"; nm_refused 'current subnet'
+nm_net 10.10.10.170; echo 'ipv4.routes=10.9.0.0/16 10.10.10.2' >>"$STATE/nm/$OWNP"; addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm routes"; nm_refused 'sets ipv4.routes'
+nm_net 10.10.10.170; echo 'connection.autoconnect-priority=999' >>"$STATE/nm/$OWNP"; addr_run 10.10.10.171 >"$tmp/out" 2>&1 && bad "nm 999"; nm_refused 'highest priority'
+nm_net 10.10.10.170; echo eth0.31 >>"$STATE/ip-links"; nm_vrun 10.31.0.18 31 24 10.31.0.1 >"$tmp/out" 2>&1 && bad "nm name taken"; nm_refused 'eth0.31 exists already'
+for hostile in "0 24 10.31.0.1" "4095 24 10.31.0.1" "31 8 10.31.0.1" "31 24 10.31.0.18" "31 24 10.99.0.1" "31;id 24 10.31.0.1"; do
+  set -- $hostile; nm_net 10.10.10.170; nm_vrun 10.31.0.18 "$@" >"$tmp/out" 2>&1 && bad "nm hostile $hostile"; nm_refused 'not valid'
+done
+ok "ncs_address (NetworkManager): Wi-Fi, an interface it does not manage, other addresses, another subnet, routes of its own, a taken name and bad values are left to a person, untouched"
+rm -f "$STATE/active-NetworkManager" "$STATE/curl-fail" "$STATE/gw-silent"
 mk_net 10.10.10.170
 addr_run 10.10.20.5 >"$tmp/out" 2>&1 && bad "another subnet accepted"
 grep -q 'MANUAL  ncs_address' "$tmp/out" && grep -q 'not in the machine.s current subnet' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_address: an address in another subnet is left to a person" || { cat "$tmp/out"; bad "address subnet"; }
@@ -1698,6 +1822,31 @@ unset NCS_PLATFORM_ROUTES
 grep -q '^curl .*--connect-to agent.example:443:10.10.10.140:8443 .*agent.example/api/agent/download/VERSION' "$CALLS" && ! grep '^curl ' "$CALLS" | grep -v -q -e '--connect-to' \
   && ok "ncs_wifi_off: the proof goes by the route the agent passed" || { cat "$tmp/out"; cat "$CALLS"; bad "wifi route"; }
 export ROOT="$OLDROOT2"
+# where NetworkManager runs it (Raspberry Pi OS, nuit-cloud/nuit-cloud#134): its profiles, netplan's files and what cloud-init kept
+WIFIP=22222222-2222-4222-8222-222222222222
+nm_wifi_net() {
+  wifi_net "$@"; ( cd "$ROOT/etc" && rm -rf ./network ./wpa_supplicant ./cloud ); nm_clean; mkdir -p "$ROOT/etc/netplan" "$ROOT/boot/firmware" "$ROOT/var/lib/cloud/instances/i" "$ROOT/var/log"
+  printf 'connection.id=home\nconnection.type=802-11-wireless\nconnection.interface-name=wlan0\nipv4.method=none\n' >"$STATE/nm/$WIFIP"; printf '%s:wlan0\n' "$WIFIP" >"$STATE/nm-active"
+  printf 'network:\n  wifis:\n    x:\n      access-points: {"home": {password: SECRETPASSPHRASE}}\n' >"$ROOT/etc/netplan/90-NM-$WIFIP.yaml"
+  printf '# wifis: an example in a comment\nnetwork:\n  version: 2\n  wifis:\n    wlan0:\n      access-points:\n        "home":\n          password: "SECRETPASSPHRASE"\n\n      optional: true\n  ethernets:\n    eth0:\n      dhcp4: true\n' >"$ROOT/boot/firmware/network-config"
+  printf '{"wifis": {"wlan0": {"password": "SECRETPASSPHRASE"}}}' >"$ROOT/var/lib/cloud/instances/i/network-config.json"; echo keep >"$ROOT/var/lib/cloud/instances/i/user-data.txt"
+  printf '\200\004\225\005wifis\224\010password\224\020SECRETPASSPHRASE\224' >"$ROOT/var/lib/cloud/instances/i/obj.pkl"   # a pickle: no colon after the word
+  printf "first line\nApplying network configuration: {'wifis': {'password': 'SECRETPASSPHRASE'}}\nlast line\n" >"$ROOT/var/log/cloud-init.log"
+}
+nm_wifi_net; wifi_run --check >/dev/null 2>&1 && bad "saved Wi-Fi passed the check"
+[ ! -s "$CALLS" ] || { cat "$CALLS"; bad "nm wifi --check changed something"; }
+wifi_run >"$tmp/out" 2>&1 || { cat "$tmp/out" "$CALLS"; bad "nm wifi apply"; }
+[ "$(nm_line 'device disconnect wlan0')" -lt "$(nm_line '^curl')" ] && [ "$(nm_line '^curl')" -lt "$(nm_line "connection delete uuid $WIFIP")" ] && grep -q 'radio wifi off' "$CALLS" \
+  && ! grep -rq SECRETPASSPHRASE "$ROOT" "$tmp/out" && ! grep -q 'ip link' "$CALLS" && ok "ncs_wifi_off (NetworkManager): let go, the platform asked, then every saved copy of the passphrase gone, none printed" || { cat "$tmp/out" "$CALLS"; grep -rl SECRETPASSPHRASE "$ROOT"; bad "nm wifi result"; }
+[ "$(cat "$ROOT/boot/firmware/network-config")" = "$(printf '# wifis: an example in a comment\nnetwork:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true')" ] && [ -f "$ROOT/etc/cloud/cloud-init.disabled" ] && [ -f "$ROOT/var/lib/cloud/instances/i/user-data.txt" ] \
+  && [ "$(cat "$ROOT/var/log/cloud-init.log")" = "$(printf 'first line\nlast line')" ] && ok "ncs_wifi_off (NetworkManager): only the wireless part goes from network-config and the log, and cloud-init does not run again" || { cat "$ROOT/boot/firmware/network-config"; bad "nm wifi files"; }
+: >"$CALLS"; wifi_run >/dev/null 2>&1 && [ ! -s "$CALLS" ] && ok "ncs_wifi_off (NetworkManager): a second run is a no-op" || { cat "$CALLS"; bad "nm wifi idempotent"; }
+nm_wifi_net; touch "$STATE/curl-fail"; wifi_run >"$tmp/out" 2>&1 && bad "nm wifi removed without the platform"
+grep -q "connection up uuid $WIFIP" "$CALLS" && ! grep -q 'connection delete\|radio' "$CALLS" && [ -f "$STATE/nm/$WIFIP" ] && grep -q SECRETPASSPHRASE "$ROOT/boot/firmware/network-config" && [ ! -e "$ROOT/etc/cloud/cloud-init.disabled" ] \
+  && ok "ncs_wifi_off (NetworkManager): when the platform is lost Wi-Fi comes back and nothing is removed" || { cat "$tmp/out" "$CALLS"; bad "nm wifi rollback"; }
+nm_wifi_net wlan0; wifi_run >"$tmp/out" 2>&1 && bad "nm wifi default route"
+grep -q 'connect a cable first' "$tmp/out" && [ ! -s "$CALLS" ] && ok "ncs_wifi_off (NetworkManager): the default route on Wi-Fi is left to a person" || { cat "$tmp/out" "$CALLS"; bad "nm wifi default route result"; }
+rm -f "$STATE/active-NetworkManager" "$STATE/curl-fail"
 # 13. ncs_login: the platform's public key is added to the login account's authorized_keys, and nothing else is touched
 ssh-keygen -q -t ed25519 -N '' -C platform -f "$tmp/platkey"; PK="$(cat "$tmp/platkey.pub")"
 stub id 'case "$*" in "-nG nuitcloud") echo nuitcloud;; "-gn nuitcloud") echo nuitcloud;; "nuitcloud") [ -e "$STATE/nouser" ] && exit 1; exit 0;; *) /usr/bin/id "$@";; esac'
@@ -2023,6 +2172,17 @@ res_run "10.20.0.22" >"$tmp/out" 2>&1 && bad "a symlinked resolv.conf was rewrit
 grep -q 'MANUAL  ncs_resolvers' "$tmp/out" && grep -q symlink "$tmp/out" && ok "ncs_resolvers: a symlinked resolv.conf is left to a person" || { cat "$tmp/out"; bad "resolvers symlink"; }
 env -u NCS_DNS_SERVERS sh "$here/bootstrap.sh" nuit-cloud-resolvers --check >/dev/null 2>&1 && ok "ncs_resolvers: with nothing asked for there is nothing to change" || bad "resolvers unasked"
 export ROOT="$OLDROOT9"
+# where NetworkManager writes resolv.conf the list goes in its configuration (nuit-cloud/nuit-cloud#134)
+stub NetworkManager '[ ! -e "$STATE/nm-dns-none" ] || echo "dns=none"'
+nm_res_net() { mkdir -p "$ROOT/etc"; ( cd "$ROOT" && rm -rf ./etc && mkdir etc ); nm_clean; printf '# Generated by NetworkManager\nsearch lab.example\nnameserver 10.10.10.1\n' >"$ROOT/etc/resolv.conf"; : >"$CALLS"; }
+NMDNS=etc/NetworkManager/conf.d/90-nuit-cloud-dns.conf
+nm_res_net; res_run "10.20.0.22,10.20.0.67" --check >/dev/null 2>&1 && bad "nm resolvers check"
+[ ! -s "$CALLS" ] && res_run "10.20.0.22,10.20.0.67" >"$tmp/out" 2>&1 && grep -qx 'servers=10.20.0.22,10.20.0.67' "$ROOT/$NMDNS" && grep -qx 'searches=lab.example' "$ROOT/$NMDNS" && [ ! -e "$ROOT/etc/resolv.conf.head" ] && res_run "10.20.0.22,10.20.0.67" --check >/dev/null 2>&1 \
+  && ok "ncs_resolvers (NetworkManager): the list and the search domain go in its configuration, and it writes resolv.conf" || { cat "$tmp/out" "$CALLS"; bad "nm resolvers"; }
+touch "$STATE/nm-reload-dead"; res_run "10.20.0.99" >"$tmp/out" 2>&1 && bad "nm resolvers unheard passed"
+grep -qx 'servers=10.20.0.22,10.20.0.67' "$ROOT/$NMDNS" && grep -q 'was put back' "$tmp/out" && [ ! -e "$ROOT/$NMDNS.nuit-old" ] && ok "ncs_resolvers (NetworkManager): a list it does not take up is put back as it was" || { cat "$tmp/out"; bad "nm resolvers undo"; }
+nm_res_net; touch "$STATE/nm-dns-none"; res_run "10.20.0.22" >/dev/null 2>&1 && [ ! -e "$ROOT/$NMDNS" ] && grep -qx 'nameserver 10.20.0.22' "$ROOT/etc/resolv.conf" && ok "ncs_resolvers: a NetworkManager told to leave resolv.conf alone is left alone, and the file is written" || bad "nm resolvers dns=none"
+( cd "$STATE" && rm -rf ./nm ./nm-* ./active-NetworkManager )
 # 20. net_resolves: a feature about to download stops first when names do not resolve; a satisfied one never asks
 stub getent 'echo "getent $*" >>"$STATE/getent-calls"; [ ! -e "$STATE/dns-down" ] || exit 2; case "$1" in hosts) echo "192.0.2.1 $2";; esac; exit 0'
 feat() { sh -c 'ROOT="'"$ROOT"'"; p() { printf "%s%s\n" "$ROOT" "$1"; }; . "'"$here"'/features.sh"; '"$1"; }

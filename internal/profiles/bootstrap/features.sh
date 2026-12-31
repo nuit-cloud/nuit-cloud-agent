@@ -692,8 +692,8 @@ f_ncs_log_root_do() {
 #     reached the platform from the new address; if the agent, the network or the machine dies in between, the timer still fires;
 #   * the change is additive while it is tried: the new address is added beside the old one, and the old one is removed only after
 #     that works; the interface is never taken down (VLANs and containers on it stay up);
-#   * only ifupdown (Debian's default) is handled; NetworkManager, systemd-networkd or an address in another subnet are reported
-#     MANUAL and left alone.
+#   * ifupdown (Debian's default) is handled here and NetworkManager (Raspberry Pi OS) by nm_addr_do below; systemd-networkd or an
+#     address in another subnet are reported MANUAL and left alone.
 # The agent passes NCS_MANAGEMENT_ADDRESS (from the signed task) and NCS_PLATFORM_URL (what to reach to prove it works), with
 # NCS_PLATFORM_ROUTES (how to reach it without the machine's own resolvers: platform_reach).
 # Another subnet is handled only when it is a tagged VLAN the platform names (nuit-cloud/nuit-cloud#197): the agent then also passes
@@ -791,6 +791,7 @@ addr_files_for() {
 
 f_ncs_address_ok() {
   [ -n "${NCS_MANAGEMENT_ADDRESS:-}" ] && addr_discover || return 1
+  if nm_active; then nm_addr_ok; return; fi
   if [ -n "${NCS_MANAGEMENT_VLAN:-}" ]; then addr_vlan_ok; return; fi
   ip -4 -o addr show dev "$A_IF" 2>/dev/null | awk '{print $4}' | grep -qx "$NCS_MANAGEMENT_ADDRESS/$A_PREFIX" || return 1
   grep -Eq "^[[:space:]]*address[[:space:]]+$NCS_MANAGEMENT_ADDRESS/" "$(p "$ADDR_STATIC_FILE")" 2>/dev/null || return 1
@@ -852,6 +853,7 @@ f_ncs_address_do() {
   target="${NCS_MANAGEMENT_ADDRESS:-}"
   [ -n "$target" ] || { echo "  no management address was given: allocate one in the portal, then apply this profile from there" >&2; return 3; }
   addr_is_ipv4 "$target" || { echo "  $target is not an IPv4 address" >&2; return 3; }
+  if nm_active; then nm_addr_do; return; fi
   command -v ifup >/dev/null 2>&1 && [ -f "$(p /etc/network/interfaces)" ] || { echo "  this machine does not use ifupdown (no /etc/network/interfaces): set $target by hand" >&2; return 3; }
   for m in NetworkManager systemd-networkd; do
     ! systemctl is-active --quiet "$m" 2>/dev/null || { echo "  $m manages the network here; this feature only handles ifupdown: set $target by hand" >&2; return 3; }
@@ -1149,6 +1151,237 @@ ROLLBACK
   rm -f "$d/armed"
   echo "  $mvif now carries $target/$mpfx and the default route by $mgw (was $A_CUR on $A_IF; the old configuration is in $ADDR_VLAN_DIR/backup)"
 }
+
+# ─── The management address where NetworkManager runs the network (nuit-cloud/nuit-cloud#134) ─────────────────────────────────────────
+# Raspberry Pi OS has NetworkManager and no ifupdown. The same discipline as above in NetworkManager's own terms:
+#   * the address goes in a profile of its own (nuit-cloud-address); the machine's own profile is never edited or deleted. It is the undo,
+#     and what the machine falls back to when the static one cannot start;
+#   * the new profile does not start by itself until the platform has been reached from it, so a restart in the middle of the change comes
+#     back on the old configuration; only then is it given a priority above every other wired profile;
+#   * the timer that undoes it is armed before anything changes, and a change is finished only while that timer has not fired.
+# With a VLAN named by the platform there are two forms. A port that already delivers that network untagged (today's address is in the
+# target's subnet, with its prefix and gateway) needs no VLAN interface: the address goes on the interface itself. Otherwise the VLAN
+# comes up beside the old address, the platform is reached through it, and a second profile (nuit-cloud-parent) then takes the old
+# address off the cable; the platform must answer once more before it is kept.
+NM_ADDR_NAME=nuit-cloud-address
+NM_PARENT_NAME=nuit-cloud-parent
+NM_ADDR_DIR="${NM_ADDR_DIR:-$ADDR_DIR/networkmanager}"
+NM_VLAN_METRIC=50   # below a cable's (100) and Wi-Fi's (600), so the VLAN's default route is the one used while both are there
+NM_DNS_FILE=/etc/NetworkManager/conf.d/90-nuit-cloud-dns.conf
+
+nm_active() { systemctl is-active --quiet NetworkManager 2>/dev/null && command -v nmcli >/dev/null 2>&1; }
+nm_is_uuid() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'; }
+# nm_con_of <interface> -> the UUID of the profile active on it (empty when NetworkManager does not run it)
+nm_con_of() { nmcli -g UUID,DEVICE connection show --active 2>/dev/null | awk -F: -v d="$1" '$2 == d {print $1; exit}'; }
+nm_prop() { nmcli -g "$2" connection show uuid "$1" 2>/dev/null; }   # nm_prop <uuid> <property>
+nm_named() { nmcli -g UUID,NAME connection show 2>/dev/null | awk -F: -v n="$1" 'NF == 2 && $2 == n {print $1}'; }   # the UUIDs of every profile of that name
+nm_ours() { nm_named "$NM_ADDR_NAME"; nm_named "$NM_PARENT_NAME"; }
+# nm_top_priority -> the highest priority of the wired profiles that start by themselves, the agent's own left out
+nm_top_priority() {
+  nmcli -g TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,NAME connection show 2>/dev/null \
+    | awk -F: -v a="$NM_ADDR_NAME" -v b="$NM_PARENT_NAME" 'BEGIN {m = -999} $1 == "802-3-ethernet" && $2 == "yes" && !(NF == 4 && ($4 == a || $4 == b)) && $3 + 0 > m {m = $3 + 0} END {print m}'
+}
+nm_starts_first() { [ "$(nm_prop "$1" connection.autoconnect)" = yes ] && [ "$(nm_prop "$1" connection.autoconnect-priority)" -gt "$(nm_top_priority)" ] 2>/dev/null; }
+
+# In place: the default route's interface runs the agent's profile with exactly this address and gateway, and it is what starts at boot;
+# on a VLAN, the cable under it runs the agent's profile with no address, which starts at boot too.
+nm_addr_ok() {
+  _ou="$(nm_con_of "$A_IF")"
+  nm_is_uuid "$_ou" && [ "$(nm_prop "$_ou" connection.id)" = "$NM_ADDR_NAME" ] || return 1
+  _op="$A_PREFIX"; _og="$A_GW"
+  if [ -n "${NCS_MANAGEMENT_VLAN:-}" ]; then
+    addr_vlan_inputs_ok || return 1
+    _op="$NCS_MANAGEMENT_PREFIX"; _og="$NCS_MANAGEMENT_GATEWAY"
+  fi
+  [ "$A_CUR/$A_PREFIX" = "$NCS_MANAGEMENT_ADDRESS/$_op" ] && [ "$A_GW" = "$_og" ] || return 1
+  [ "$(nm_prop "$_ou" ipv4.method)" = manual ] && [ "$(nm_prop "$_ou" ipv4.addresses)" = "$NCS_MANAGEMENT_ADDRESS/$_op" ] && [ "$(nm_prop "$_ou" ipv4.gateway)" = "$_og" ] || return 1
+  nm_starts_first "$_ou" || return 1
+  case "$(nm_prop "$_ou" connection.type)" in
+    802-3-ethernet) return 0 ;;
+    vlan)
+      [ -z "${NCS_MANAGEMENT_VLAN:-}" ] || [ "$(nm_prop "$_ou" vlan.id)" = "$NCS_MANAGEMENT_VLAN" ] || return 1
+      nm_parent_ok "$A_PARENT" ;;
+    *) return 1 ;;
+  esac
+}
+nm_parent_ok() { # nm_parent_ok <interface>: it runs the agent's profile with no IPv4 address, and will at boot
+  _pu="$(nm_con_of "$1")"
+  nm_is_uuid "$_pu" && [ "$(nm_prop "$_pu" connection.id)" = "$NM_PARENT_NAME" ] && [ "$(nm_prop "$_pu" ipv4.method)" = disabled ] && nm_starts_first "$_pu"
+}
+
+# nm_new <name>: the UUID of the profile of that name this run made (not in the list taken before the change)
+nm_new() { nm_named "$1" | grep -vxF -f "$d/before.ours" | head -n 1; }
+nm_up() { nmcli -w 20 connection up uuid "$1" >/dev/null 2>&1; }
+nm_start_at_boot() { nmcli connection modify uuid "$1" connection.autoconnect yes connection.autoconnect-priority "$nm_prio" >/dev/null 2>&1; }
+# nm_undo <why>: everything back at once, and the timer off
+nm_undo() {
+  sh "$d/rollback.sh" >/dev/null 2>&1
+  systemctl stop nuit-cloud-address-rollback.timer >/dev/null 2>&1 || true
+  echo "  $1, so the old configuration was put back" >&2
+  return 1
+}
+# nm_carries <interface> <address/prefix> <gateway>: the default route goes by that gateway on that interface, from that address
+nm_carries() { addr_discover && [ "$A_IF" = "$1" ] && [ "$A_CUR/$A_PREFIX" = "$2" ] && [ "$A_GW" = "$3" ]; }
+nm_others_on() { ip -4 -o addr show dev "$1" 2>/dev/null | awk '{print $4}' | grep -vxF "${2:-none}" || true; }   # nm_others_on <interface> [<address/prefix>]
+nm_free() { # nm_free <interface> <address>: no other device on that network answers for it
+  command -v arping >/dev/null 2>&1 || { apt-get install -y -qq iputils-arping >/dev/null 2>&1 || true; }
+  ! command -v arping >/dev/null 2>&1 || arping -D -q -c 2 -w 3 -I "$1" "$2" >/dev/null 2>&1
+}
+
+nm_addr_do() {
+  # (f_ncs_address_do has checked that $target is an IPv4 address and that NetworkManager runs this machine's network)
+  command -v systemd-run >/dev/null 2>&1 || { echo "  systemd-run is needed for the safety timer; set $target by hand" >&2; return 3; }
+  addr_discover && [ -n "$A_GW" ] && [ -n "$A_CUR" ] || { echo "  could not find the default route and the address on it" >&2; return 3; }
+  addr_is_ipv4 "$A_CUR" && addr_is_ipv4 "$A_GW" || { echo "  the default route is not plain IPv4" >&2; return 3; }
+  o_if="$A_IF"; o_cur="$A_CUR"; o_pfx="$A_PREFIX"; o_gw="$A_GW"; par="$A_PARENT"
+  printf '%s\n' "$o_if" | grep -Eq '^[a-zA-Z0-9._-]{1,15}$' && printf '%s\n' "$par" | grep -Eq '^[a-zA-Z0-9_-]{1,15}$' || { echo "  odd interface name $o_if" >&2; return 3; }
+  o_con="$(nm_con_of "$o_if")"
+  nm_is_uuid "$o_con" || { echo "  NetworkManager manages the network here but not $o_if, which has the default route: set $target by hand" >&2; return 3; }
+  case "$(nm_prop "$o_con" connection.type)" in
+    802-3-ethernet) ;;
+    802-11-wireless) echo "  the default route is on the wireless interface $o_if: connect a cable first, then run this again" >&2; return 3 ;;
+    vlan)
+      [ -n "${NCS_MANAGEMENT_VLAN:-}" ] || { echo "  the default route is on the VLAN interface $o_if and the platform names no VLAN: set $target by hand" >&2; return 3; }
+      [ "$(nm_prop "$o_con" connection.id)" = "$NM_ADDR_NAME" ] || { echo "  the default route is on the VLAN interface $o_if, which the agent did not make: moving it is left to a person" >&2; return 3; } ;;
+    *) echo "  the default route is on $o_if, which is not a wired interface: set $target by hand" >&2; return 3 ;;
+  esac
+  [ -z "$(nm_others_on "$o_if" "$o_cur/$o_pfx")" ] || { echo "  $o_if carries other addresses too ($(echo $(nm_others_on "$o_if" "$o_cur/$o_pfx"))): set $target by hand" >&2; return 3; }
+
+  # which form: an address on the interface itself, or on the VLAN's own
+  tagged=0; t_if="$o_if"; t_pfx="$o_pfx"; t_gw="$o_gw"
+  if [ -n "${NCS_MANAGEMENT_VLAN:-}" ]; then
+    addr_vlan_inputs_ok || { echo "  the management VLAN, prefix or gateway is not valid (a VLAN from 1 to 4094, a prefix from 16 to 30, a gateway in the address's subnet that is not the address)" >&2; return 3; }
+    [ -n "${NCS_PLATFORM_URL:-}" ] || { echo "  the platform's address was not passed in, so the move cannot be proved safe" >&2; return 3; }
+    vid="$NCS_MANAGEMENT_VLAN"; t_pfx="$NCS_MANAGEMENT_PREFIX"; t_gw="$NCS_MANAGEMENT_GATEWAY"
+    if [ "$o_if" = "$par" ] && [ "$(addr_net_of "$o_cur" "$t_pfx")" = "$(addr_net_of "$target" "$t_pfx")" ]; then
+      [ "$o_pfx" = "$t_pfx" ] && [ "$o_gw" = "$t_gw" ] || { echo "  $target/$t_pfx overlaps the machine's current network ($o_cur/$o_pfx by $o_gw on $par), which is not the one the platform names (gateway $t_gw): nothing was changed" >&2; return 3; }
+    else
+      tagged=1; t_if="$(vlan_dev "$par" "$vid")"
+      printf '%s\n' "$t_if" | grep -Eq '^[a-zA-Z0-9._-]{1,15}$' || { echo "  odd VLAN interface name $t_if: set $target by hand" >&2; return 3; }
+      vlan_name_free "$t_if" "$par" "$vid" || { echo "  $t_if exists already and is not VLAN $vid on $par: set $target by hand" >&2; return 3; }
+      [ "$o_if" = "$par" ] || [ "$o_if" = "$t_if" ] || { echo "  the default route is on the VLAN interface $o_if already: moving from one VLAN to another is left to a person" >&2; return 3; }
+      if [ "$o_if" = "$par" ] && ip link show dev "$t_if" >/dev/null 2>&1; then echo "  $t_if exists already, configured some other way: set $target by hand" >&2; return 3; fi
+      [ "$o_if" = "$par" ] || [ -z "$(nm_others_on "$par")" ] || nm_is_uuid "$(nm_con_of "$par")" || { echo "  $par has an address NetworkManager did not give it: set $target by hand" >&2; return 3; }
+    fi
+  else
+    [ "$(addr_net_of "$target" "$o_pfx")" = "$(addr_net_of "$o_cur" "$o_pfx")" ] || { echo "  $target is not in the machine's current subnet ($o_cur/$o_pfx): change subnets by hand" >&2; return 3; }
+  fi
+  [ "$target" != "$t_gw" ] || { echo "  $target is the gateway's own address" >&2; return 3; }
+  if ip -4 -o addr show 2>/dev/null | awk -v v="$t_if" '$2 != v {print $4}' | grep -q "^$target/"; then echo "  $target is already on another interface of this machine: nothing was changed" >&2; return 1; fi
+  nm_prio="$(nm_top_priority)"
+  [ "$nm_prio" -lt 999 ] || { echo "  another wired profile already has the highest priority there is (999): lower it, then run this again" >&2; return 3; }
+  nm_prio=$((nm_prio + 1)); [ "$nm_prio" -ge 100 ] || nm_prio=100
+
+  # what the cable's own profile holds that the new one would not: left to a person rather than dropped
+  p_con="$(nm_con_of "$par")"
+  for _np in ipv4.routes ipv4.routing-rules ipv6.addresses ipv6.routes 802-3-ethernet.cloned-mac-address; do
+    [ "$tagged" = 0 ] || break
+    [ -z "$(nm_prop "$o_con" "$_np")" ] || { echo "  $o_if's own profile sets $_np, which the static profile would not carry: set $target by hand" >&2; return 3; }
+  done
+  v6="$(nm_prop "$o_con" ipv6.method)"; case "$v6" in auto|ignore|disabled|link-local) ;; *) v6=auto ;; esac
+  [ "$tagged" = 0 ] || v6=auto
+  dns=""; search=""
+  if [ ! -f "$(p "$NM_DNS_FILE")" ]; then   # (with it, NetworkManager lists the platform's resolvers whatever a profile says)
+    for _nd in $(nmcli -g IP4.DNS device show "$o_if" 2>/dev/null | tr '|,' '  '); do if addr_is_ipv4 "$_nd"; then dns="$dns${dns:+,}$_nd"; fi; done
+    for _nd in $(nmcli -g IP4.DOMAIN device show "$o_if" 2>/dev/null | tr '|,' '  '); do if nm_is_domain "$_nd"; then search="$search${search:+,}$_nd"; fi; done
+  fi
+  if [ "$o_cur" != "$target" ] && [ "$t_if" = "$o_if" ]; then
+    nm_free "$o_if" "$target" || { echo "  another device already answers for $target on the network: nothing was changed" >&2; return 1; }
+  fi
+
+  # what there is now (NetworkManager owns the addresses and routes of the interfaces it changes here; everything else must survive), then
+  # the timer that undoes everything
+  d="$(p "$NM_ADDR_DIR")"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$(p "$ADDR_DIR")" "$d"
+  addr_snapshot "$d"
+  awk -v a="$o_if" -v b="$par" -v c="$t_if" '$1 != a && $1 != b && $1 != c' "$d/before.addrs" >"$d/x" && mv "$d/x" "$d/before.addrs"
+  awk -v a="$o_if" -v b="$par" -v c="$t_if" '{for (i = 1; i < NF; i++) if ($i == "dev" && ($(i + 1) == a || $(i + 1) == b || $(i + 1) == c)) next; print}' "$d/before.routes" >"$d/x" && mv "$d/x" "$d/before.routes"
+  { echo none; nm_ours; } >"$d/before.ours"
+  o_cons="$o_con"; [ "$p_con" = "$o_con" ] || ! nm_is_uuid "$p_con" || o_cons="$p_con $o_con"
+  cat >"$d/rollback.sh" <<ROLLBACK
+#!/bin/sh
+# Put the machine's network back as it was before the management address was applied. Run by the safety timer, or at once if the
+# change could not be proved to work. Written by the nuit-cloud agent's ncs_address feature.
+PATH="\$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+echo "nuit-cloud: undoing the management address change"
+rm -f "$d/armed"
+# the profiles this change made: they stop starting by themselves first, so nothing brings them back
+made="\$(nmcli -g UUID,NAME connection show | awk -F: 'NF == 2 && (\$2 == "$NM_ADDR_NAME" || \$2 == "$NM_PARENT_NAME") {print \$1}' | grep -vxF -f "$d/before.ours")"
+for u in \$made; do nmcli connection modify uuid "\$u" connection.autoconnect no; done
+# the profiles that were in use, wherever they are no longer
+for u in $o_cons; do
+  nmcli -g UUID connection show --active | grep -qx "\$u" || nmcli -w 30 connection up uuid "\$u" || nmcli -w 30 connection up uuid "\$u"
+done
+for u in \$made; do nmcli connection delete uuid "\$u"; done
+# and whatever else the machine had on its network (put back if it is missing)
+while read -r ifc cidr; do ip addr add "\$cidr" dev "\$ifc" 2>/dev/null; done <"$d/before.addrs"
+while IFS= read -r line; do ip route replace \$line 2>/dev/null; done <"$d/before.routes"
+exit 0
+ROLLBACK
+  chmod 700 "$d/rollback.sh"
+  after="$ADDR_ROLLBACK_SECONDS"; [ "$tagged" = 0 ] || after=$((ADDR_ROLLBACK_SECONDS * 2))   # two proofs
+  systemd-run --quiet --unit=nuit-cloud-address-rollback --collect --on-active="${after}s" /bin/sh "$d/rollback.sh" || { echo "  could not arm the safety timer; nothing was changed" >&2; return 1; }
+  : >"$d/armed"
+  # what an unfinished run left: profiles of the agent's that are not in use and would never start
+  for _nl in $(nm_ours); do
+    nmcli -g UUID connection show --active 2>/dev/null | grep -qx "$_nl" || [ "$(nm_prop "$_nl" connection.autoconnect)" = yes ] || nmcli connection delete uuid "$_nl" >/dev/null 2>&1 || true
+  done
+
+  # 1. the new profile, which does not start by itself yet
+  if [ "$tagged" = 0 ]; then
+    set -- type ethernet con-name "$NM_ADDR_NAME" ifname "$t_if"
+  else
+    set -- type vlan con-name "$NM_ADDR_NAME" ifname "$t_if" dev "$par" id "$vid" ipv4.route-metric "$NM_VLAN_METRIC"
+  fi
+  set -- "$@" autoconnect no ipv6.method "$v6" ipv4.method manual ipv4.addresses "$target/$t_pfx" ipv4.gateway "$t_gw"
+  [ -z "$dns" ] || set -- "$@" ipv4.dns "$dns"
+  [ -z "$search" ] || set -- "$@" ipv4.dns-search "$search"
+  nmcli connection add "$@" >/dev/null 2>&1 || { nm_undo "NetworkManager did not take the new profile"; return 1; }
+  n_con="$(nm_new "$NM_ADDR_NAME")"
+  nm_is_uuid "$n_con" || { nm_undo "the new profile is not there after adding it"; return 1; }
+  if [ "$tagged" = 1 ] && [ "$o_if" != "$t_if" ]; then
+    # the VLAN with no address first, to ask that network whether another device has it
+    nmcli connection modify uuid "$n_con" ipv4.method disabled ipv4.addresses "" ipv4.gateway "" ipv4.dns "" ipv4.dns-search "" ipv6.method disabled >/dev/null 2>&1 && nm_up "$n_con" || { nm_undo "could not bring $t_if up"; return 1; }
+    nm_free "$t_if" "$target" || { nm_undo "another device already answers for $target on VLAN $vid"; return 1; }
+    nmcli connection modify uuid "$n_con" ipv4.addresses "$target/$t_pfx" ipv4.gateway "$t_gw" ipv4.dns "$dns" ipv4.dns-search "$search" ipv4.method manual ipv6.method "$v6" >/dev/null 2>&1 || { nm_undo "could not give $t_if its address"; return 1; }
+  fi
+  # 2. in use: on the interface itself it takes the old profile's place; a VLAN comes up beside it
+  nm_up "$n_con" || { nm_undo "NetworkManager could not bring $target up on $t_if"; return 1; }
+  nm_carries "$t_if" "$target/$t_pfx" "$t_gw" || { nm_undo "the default route did not move to $t_gw from $target on $t_if"; return 1; }
+  # 3. proof: the platform must be reachable from the new address
+  if [ "$tagged" = 1 ]; then ping -c 2 -W 3 -I "$t_if" "$t_gw" >/dev/null 2>&1 || { nm_undo "the gateway $t_gw did not answer on $t_if"; return 1; }; fi
+  if [ -n "${NCS_PLATFORM_URL:-}" ]; then
+    platform_prove --interface "$target" || { nm_undo "the platform could not be reached from $target"; return 1; }
+  else
+    ping -c 2 -W 3 -I "$target" "$t_gw" >/dev/null 2>&1 || { nm_undo "the gateway $t_gw could not be reached from $target"; return 1; }
+  fi
+  # 4. on a VLAN, the old address goes only now, and the platform must still answer
+  np_con=""
+  if [ "$tagged" = 1 ] && ! nm_parent_ok "$par"; then
+    nmcli connection add type ethernet con-name "$NM_PARENT_NAME" ifname "$par" autoconnect no ipv4.method disabled ipv6.method disabled >/dev/null 2>&1 || { nm_undo "NetworkManager did not take the profile for $par"; return 1; }
+    np_con="$(nm_new "$NM_PARENT_NAME")"
+    nm_is_uuid "$np_con" && nm_up "$np_con" || { nm_undo "could not take the old address off $par"; return 1; }
+    nm_carries "$t_if" "$target/$t_pfx" "$t_gw" || { nm_undo "$t_if did not keep $target when the old address went"; return 1; }
+    platform_prove --interface "$target" || { nm_undo "the platform could not be reached from $target once the old address was gone"; return 1; }
+  fi
+  # 5. nothing else on the network may have been lost
+  if ! addr_lost "$d" ""; then
+    addr_heal "$d"
+    addr_lost "$d" "" || { nm_undo "the change would have lost other network configuration ($(tr '\n' ';' <"$d/lost"))"; return 1; }
+  fi
+  # 6. kept: the timer off, and from now on these are what starts at boot (unless the timer got there first)
+  systemctl stop nuit-cloud-address-rollback.timer >/dev/null 2>&1 || true
+  [ -e "$d/armed" ] || { nm_undo "the change took too long and the safety timer undid it"; return 1; }
+  nm_start_at_boot "$n_con" && { [ -z "$np_con" ] || nm_start_at_boot "$np_con"; } || { nm_undo "could not make the new profile start at boot"; return 1; }
+  rm -f "$d/armed"
+  # an earlier address of the agent's own is replaced; the machine's own profiles stay
+  for _nl in $(nm_named "$NM_ADDR_NAME"); do [ "$_nl" = "$n_con" ] || nmcli connection delete uuid "$_nl" >/dev/null 2>&1 || true; done
+  if [ "$tagged" = 0 ]; then for _nl in $(nm_named "$NM_PARENT_NAME"); do nmcli connection delete uuid "$_nl" >/dev/null 2>&1 || true; done
+  elif [ -n "$np_con" ]; then for _nl in $(nm_named "$NM_PARENT_NAME"); do [ "$_nl" = "$np_con" ] || nmcli connection delete uuid "$_nl" >/dev/null 2>&1 || true; done; fi
+  echo "  $t_if now uses $target/$t_pfx as a static address, default route by $t_gw (was $o_cur on $o_if; NetworkManager profile $NM_ADDR_NAME, the machine's own profile is kept)"
+}
+
+# nm_is_domain <word>: a DNS name such as a DHCP server gives as the search domain
+nm_is_domain() { printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'; }
 
 # ─── The tenant VLAN slice (ticket #67; ports nuit-cloud/nuit-cloud-servers scripts/server-vlan5.sh) ───────────────────────────────────────────────────────
 # Adds a VLAN sub-interface (<parent>.<id>, or vlan<id> where that would not fit) on the machine's default-route interface carrying
@@ -1977,8 +2210,48 @@ wifi_files() { # the ifupdown files and wpa_supplicant files that mention wirele
     [ -f "$f" ] && printf '%s\n' "$f"
   done
 }
+# What NetworkManager and cloud-init keep of a wireless network (Raspberry Pi OS, nuit-cloud/nuit-cloud#134): NetworkManager's saved
+# profiles (in its own directory or netplan's), the network-config the image was given on the boot partition, and cloud-init's copies of
+# that and its logs. Only names of files are ever printed.
+nm_wifi_profiles() { nmcli -g UUID,TYPE connection show 2>/dev/null | awk -F: '$2 == "802-11-wireless" {print $1}'; }
+WIFI_WORDS='(^|[^A-Za-z0-9_-])(wifis|access-points)["'"'"']?[[:space:]]*:'
+wifi_yaml() { # the netplan files and network-config that name a wireless network (a comment does not count)
+  for f in "$(p /etc/netplan)"/*.yaml "$(p /boot/firmware/network-config)"; do
+    [ -f "$f" ] && grep -v '^[[:space:]]*#' "$f" | grep -Eq "$WIFI_WORDS" && printf '%s\n' "$f"
+  done
+  return 0
+}
+# (cloud-init's own copies: one is a Python pickle, where no colon follows the word, so the word alone counts)
+wifi_cached() { [ ! -d "$(p /var/lib/cloud)" ] || LC_ALL=C grep -rlaE 'wifis|access-points' "$(p /var/lib/cloud)" 2>/dev/null || true; }
+wifi_logs() { for f in "$(p /var/log)"/cloud-init*.log; do [ -f "$f" ] && grep -qaE "$WIFI_WORDS" "$f" && printf '%s\n' "$f"; done; return 0; }
+wifi_forgotten() { [ -z "$(nm_wifi_profiles)$(wifi_yaml)$(wifi_cached)$(wifi_logs)" ]; }
+# wifi_yaml_without <file>: the file without its wifis: block (the line and everything indented under it)
+wifi_yaml_without() {
+  awk '
+    { match($0, /^[ ]*/); ind = RLENGTH; blank = ($0 ~ /^[[:space:]]*$/) }
+    skip && (blank || ind > depth) { next }
+    { skip = 0 }
+    /^[ ]*["\047]?wifis["\047]?[[:space:]]*:/ { skip = 1; depth = ind; next }
+    { print }' "$1"
+}
+nm_wifi_forget() {
+  for u in $(nm_wifi_profiles); do nmcli connection delete uuid "$u" >/dev/null 2>&1 || { echo "  NetworkManager did not delete a saved wireless network" >&2; return 1; }; done
+  nmcli radio wifi off >/dev/null 2>&1 || true
+  for f in $(wifi_yaml); do
+    wifi_yaml_without "$f" >"$f.nuit-new" && cat "$f.nuit-new" >"$f" || { rm -f "$f.nuit-new"; echo "  could not take the wireless network out of ${f#"$ROOT"}" >&2; return 1; }
+    rm -f "$f.nuit-new"
+  done
+  if [ -n "$(wifi_cached)" ]; then
+    # cloud-init has done its work (the machine is enrolled); without its copies it must not take the next start for a first one
+    mkdir -p "$(p /etc/cloud)" && : >"$(p /etc/cloud/cloud-init.disabled)" || return 1
+    wifi_cached | while IFS= read -r f; do rm -f "$f"; done
+  fi
+  for f in $(wifi_logs); do grep -vaE "$WIFI_WORDS" "$f" >"$f.nuit-new" || true; cat "$f.nuit-new" >"$f"; rm -f "$f.nuit-new"; done
+  wifi_forgotten || { echo "  a wireless network is still saved in: $(echo $(wifi_yaml) $(wifi_cached) $(wifi_logs))" >&2; return 1; }
+}
 f_ncs_wifi_off_ok() {
   ifs="$(wifi_ifaces)"
+  if [ -n "$ifs" ] && nm_active; then wifi_forgotten || return 1; fi
   for i in $ifs; do
     [ "$(cat "$(p /sys/class/net)/$i/operstate" 2>/dev/null)" = up ] && return 1
     for f in $(wifi_files); do
@@ -2003,11 +2276,18 @@ f_ncs_wifi_off_do() {
   [ -n "$dev" ] || { echo "  there is no default route: nothing is carrying the machine's traffic" >&2; return 3; }
   f_ncs_wired_ok || { echo "  no wired connection is up: connect a cable, then run this again" >&2; return 3; }
   [ -n "${NCS_PLATFORM_URL:-}" ] || { echo "  the platform's address was not passed in, so the change cannot be proved safe" >&2; return 3; }
-  # 1. wireless interfaces down (reversible)
-  for i in $ifs; do ip link set "$i" down; done
+  # 1. wireless interfaces down (reversible; NetworkManager would bring back one that was only set down, so it is asked to let go)
+  nm=0; nm_cons=""
+  if nm_active; then
+    nm=1
+    for i in $ifs; do u="$(nm_con_of "$i")"; if nm_is_uuid "$u"; then nm_cons="$nm_cons $u"; nmcli -w 15 device disconnect "$i" >/dev/null 2>&1 || true; fi; done
+  else
+    for i in $ifs; do ip link set "$i" down; done
+  fi
   # 2. proof: the platform must still be reachable by the wired path
   if ! wifi_proof; then
-    for i in $ifs; do ip link set "$i" up; done
+    if [ "$nm" = 1 ]; then for u in $nm_cons; do nmcli -w 30 connection up uuid "$u" >/dev/null 2>&1 || true; done
+    else for i in $ifs; do ip link set "$i" up; done; fi
     echo "  the platform could not be reached with wireless off, so the wireless interfaces were switched back on" >&2
     return 1
   fi
@@ -2025,6 +2305,7 @@ f_ncs_wifi_off_do() {
       esac
     done
   done
+  if [ "$nm" = 1 ]; then nm_wifi_forget || return 1; fi
   command -v rfkill >/dev/null 2>&1 && rfkill block wifi 2>/dev/null || true
   echo "  wireless interfaces ($(echo $ifs)) are off, nothing remembers the network, and the platform answers over $dev"
 }
@@ -2428,6 +2709,8 @@ CONF
 # /etc/resolv.conf list exactly those, in that order. A `domain`/`search` line already there is kept. The same servers go in
 # resolv.conf.head, which dhcpcd puts first whenever it writes the file again, so a later lease cannot put the dead ones back in front.
 # A resolv.conf that is a symlink (systemd-resolved) is somebody else's to manage: left to a person.
+# Where NetworkManager writes resolv.conf (Raspberry Pi OS, nuit-cloud/nuit-cloud#134) the list goes in its own configuration instead, as the
+# global DNS that stands for every connection: a file written by hand would last only until the next lease.
 NCS_RESOLV_CONF="${NCS_RESOLV_CONF:-/etc/resolv.conf}"
 resolver_words() { printf '%s' "${NCS_DNS_SERVERS:-}" | tr ',' ' ' | tr -s ' ' '\n' | grep -v '^$'; }
 resolvers_valid() {
@@ -2439,13 +2722,48 @@ resolvers_valid() {
   [ "$n" -ge 1 ] && [ "$n" -le 3 ]
 }
 resolvers_current() { awk '$1=="nameserver" {print $2}' "$(p "$NCS_RESOLV_CONF")" 2>/dev/null; }
+# NetworkManager writes resolv.conf, unless its configuration says it does not, or the file is another program's link
+nm_writes_resolv() {
+  nm_active || return 1
+  case "$(readlink "$(p "$NCS_RESOLV_CONF")" 2>/dev/null)" in ''|*/run/NetworkManager/*) ;; *) return 1 ;; esac
+  ! NetworkManager --print-config 2>/dev/null | grep -Eq '^[[:space:]]*(dns=none|rc-manager=unmanaged)[[:space:]]*$'
+}
+nm_dns_servers() { awk -F= '$1 == "servers" {print $2}' "$(p "$NM_DNS_FILE")" 2>/dev/null; }
+nm_resolvers_do() {
+  f="$(p "$NM_DNS_FILE")"; keep=""
+  for w in $(awk '$1=="domain" || $1=="search" {$1 = ""; print}' "$(p "$NCS_RESOLV_CONF")" 2>/dev/null); do if nm_is_domain "$w"; then keep="$keep${keep:+,}$w"; fi; done
+  mkdir -p "$(dirname "$f")"
+  rm -f "$f.nuit-old"; [ ! -f "$f" ] || cp -p "$f" "$f.nuit-old" || return 1
+  {
+    echo "# Written by nuit-cloud (the ncs_resolvers feature): the platform's resolvers, for every connection."
+    echo "[global-dns]"
+    [ -z "$keep" ] || echo "searches=$keep"
+    echo ""
+    echo "[global-dns-domain-*]"
+    echo "servers=$(resolver_words | tr '\n' ',' | sed 's/,$//')"
+  } >"$f.nuit-new" && chmod 644 "$f.nuit-new" && mv "$f.nuit-new" "$f" || return 1
+  if nmcli general reload >/dev/null 2>&1; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if [ "$(resolvers_current)" = "$(resolver_words)" ]; then
+        rm -f "$f.nuit-old"; echo "  resolvers set to: $(resolver_words | tr '\n' ' ')(in NetworkManager's configuration)"; return 0
+      fi
+      sleep 1
+    done
+  fi
+  if [ -f "$f.nuit-old" ]; then mv "$f.nuit-old" "$f"; else rm -f "$f"; fi
+  nmcli general reload >/dev/null 2>&1 || true
+  echo "  NetworkManager did not put the platform's resolvers in $NCS_RESOLV_CONF, so its configuration was put back" >&2
+  return 1
+}
 f_ncs_resolvers_ok() {
   [ -n "${NCS_DNS_SERVERS:-}" ] || return 0   # nothing is asked: there is nothing to be out of line with
   resolvers_valid || return 1
+  if nm_writes_resolv; then [ "$(nm_dns_servers)" = "$(resolver_words | tr '\n' ',' | sed 's/,$//')" ] || return 1; fi
   [ "$(resolvers_current)" = "$(resolver_words)" ]
 }
 f_ncs_resolvers_do() {
   resolvers_valid || { echo "  the task carries no usable resolver list (one to three IPv4 addresses)" >&2; return 3; }
+  if nm_writes_resolv; then nm_resolvers_do; return; fi
   f="$(p "$NCS_RESOLV_CONF")"
   if [ -L "$f" ]; then echo "  $NCS_RESOLV_CONF is a symlink (systemd-resolved?): set its resolvers where it is managed, then run this again" >&2; return 3; fi
   mkdir -p "$(dirname "$f")"
