@@ -223,9 +223,6 @@ func (r Runner) profile(ctx context.Context, task *taskverify.Task) client.Repor
 	}
 	apply := task.Name == "profile-apply"
 	var env []string
-	if _, ok := task.Params["network"].(map[string]any); !ok && name == noRootProfile {
-		return client.Report{Status: "failed", ExitCode: &one, Output: "the " + noRootProfile + " profile needs network: the management address the machine must have for good"}
-	}
 	if raw, ok := task.Params["network"].(map[string]any); ok {
 		netEnv, err := managementEnvironment(raw, r.PlatformURL)
 		if err != nil {
@@ -385,10 +382,6 @@ func (r Runner) profile(ctx context.Context, task *taskverify.Task) client.Repor
 func stringParam(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 
 const controlPlaneProfile = "nuit-cloud-control-plane"
-
-// noRootProfile closes every way to root for the platform's login, the last set-up step of a Control Plane Server (nuit-cloud/nuit-cloud#134).
-// It runs only with network, the address the machine must already use permanently: the change cannot be undone.
-const noRootProfile = "nuit-cloud-no-root"
 
 // platformNetworkProfile puts a machine on the platform services network (nuit-cloud/nuit-cloud#251); it runs only with platformNetwork.
 const platformNetworkProfile = "nuit-cloud-platform-network"
@@ -738,7 +731,7 @@ func (r Runner) routesEnvironment(ctx context.Context, env []string) []string {
 	return []string{"NCS_PLATFORM_ROUTES=" + strings.Join(kept, " ")}
 }
 
-// managementEnvironment turns the signed management network (`network` of the nuit-cloud-address and nuit-cloud-no-root profiles) into what the ncs_address
+// managementEnvironment turns the signed management network (`network` of the nuit-cloud-address profile) into what the ncs_address
 // feature reads. Without vlanId the address moves within the current subnet, as before, and prefix and gateway must be absent. With
 // vlanId (1-4094) the address moves onto that tagged VLAN, and prefix (16-30) and gateway (an IPv4 address inside the address's subnet,
 // neither the address itself nor the subnet's network or broadcast address) are required (nuit-cloud/nuit-cloud#197).
