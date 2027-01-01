@@ -97,12 +97,14 @@ type Network struct {
 }
 
 type Interface struct {
-	Name      string   `json:"name"`
-	Kind      string   `json:"kind"` // wired, wireless, virtual or loopback
-	Up        bool     `json:"up"`
-	SpeedMbps int      `json:"speedMbps"` // -1 when the link does not say
-	MAC       string   `json:"mac,omitempty"`
-	Addresses []string `json:"addresses"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"` // wired, wireless, virtual or loopback
+	Up        bool   `json:"up"`
+	SpeedMbps int    `json:"speedMbps"` // -1 when the link does not say
+	// MaxSpeedMbps is the highest speed a wired port supports; left out when its driver does not say.
+	MaxSpeedMbps int      `json:"maxSpeedMbps,omitempty"`
+	MAC          string   `json:"mac,omitempty"`
+	Addresses    []string `json:"addresses"`
 }
 
 type Route struct {
@@ -150,7 +152,9 @@ type Sources struct {
 	Interfaces func() ([]net.Interface, error)
 	Addrs      func(net.Interface) ([]net.Addr, error)
 	Statfs     func(path string) (total, free int64, err error)
-	Open       func(path string) error
+	// LinkModes is which link modes a port supports, as the kernel's bitmap (linkmodes.go); nil when it is not read or the driver does not say.
+	LinkModes func(name string) []uint32
+	Open      func(path string) error
 }
 
 // Real is the real machine.
@@ -163,6 +167,7 @@ func Real() Sources {
 		Now:        time.Now,
 		Hostname:   os.Hostname,
 		Interfaces: net.Interfaces,
+		LinkModes:  supportedLinkModes,
 		Addrs:      func(i net.Interface) ([]net.Addr, error) { return i.Addrs() },
 		Statfs: func(path string) (int64, int64, error) {
 			var s syscall.Statfs_t
@@ -440,6 +445,12 @@ func collectNetwork(s Sources, problem func(string, error)) Network {
 		if text, err := s.read("/sys/class/net/" + i.Name + "/speed"); err == nil {
 			if v, err := strconv.Atoi(strings.TrimSpace(text)); err == nil && v > 0 {
 				item.SpeedMbps = v
+			}
+		}
+		if item.Kind == "wired" && s.LinkModes != nil {
+			// a port that is faster now than what it says it supports has not said what it supports
+			if v := maxSpeed(s.LinkModes(i.Name)); v >= item.SpeedMbps {
+				item.MaxSpeedMbps = v
 			}
 		}
 		if addrs, err := s.Addrs(i); err == nil {
