@@ -331,7 +331,7 @@ func realInterfaces() []Interface {
 
 // Known says whether this agent can collect a kind. A kind the platform asks for that is not here is simply not sent.
 func (c Collector) Known(kind string) bool {
-	return kind == Network || kind == Clock || kind == Runtime || kind == DNS || kind == TaskKeys || kind == Firewall || kind == Ingress || kind == Boot
+	return kind == Network || kind == Clock || kind == Runtime || kind == DNS || kind == TaskKeys || kind == Firewall || kind == Ingress || kind == Boot || kind == Power
 }
 
 // Collect reads one kind: what is sent as the observation's `data`, and its version. The version is a digest of what the fact *is*, so a fact that has
@@ -372,6 +372,9 @@ func (c Collector) Collect(ctx context.Context, kind string) (any, string, error
 	}
 	if kind == Boot {
 		return c.boot()
+	}
+	if kind == Power {
+		return c.power(ctx)
 	}
 	if kind != Network {
 		return nil, "", nil

@@ -369,7 +369,7 @@ type checkInBody struct {
 const (
 	minObserveInterval = time.Minute
 	maxObserveInterval = 24 * time.Hour
-	maxWanted          = 8
+	maxWanted          = 16
 )
 
 func (c *Client) now() time.Time {
