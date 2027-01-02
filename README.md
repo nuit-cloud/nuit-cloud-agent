@@ -4,6 +4,7 @@ The program a **Nuit Cloud Server** runs so the nuit·cloud platform can commiss
 
 - It **only calls out** to the platform over HTTPS; it listens on nothing. No SSH, no `sudo` list, no root password held by the platform.
 - It does **only what the platform signs**, and only tasks in its own closed catalog: `ping`, `survey`, `profile-check`, `profile-apply`, `update-agent`, `runtime-smoke`, `address-scan`, `ssh-confirm`, `firewall-confirm`, `runtime-repair`, `set-hostname`, `connectivity-check`, `service-log`, `trust-key`, `retire-key`, `volume-export`, `volume-import`, `volume-remove`, `tenant-address`, `root-console`, `grub-password`, `ssh-key-remove`, `oci-saas-certificates`, `runtime-diagnose`, `runtime-force-stop`. A task is run only if its Ed25519 signature verifies against the key it names, one the agent trusts (given at enrollment, or added by a `trust-key` task), it is for this machine, it has not expired, and it has not been run before.
+- **One exception, and it only ever lets go:** after a boot it looks once whether another machine answers for an address a signed task put on this one, and if so takes that address off by itself ([below](#the-look-after-a-boot)). It never adds anything to the machine without a signed task.
 - One static binary (no runtime on the machine), for linux/amd64 and linux/arm64.
 
 The design and the reasons are in the platform repository: `docs/adr/0001-machines-are-commissioned-by-a-pull-agent.md`, amended by `docs/adr/0007-capabilities-own-their-machine-tasks.md`: besides its compiled-in catalog, the agent runs **signed task definitions** a capability released and the platform owner allowed (see below).
@@ -201,6 +202,18 @@ Node faults are dealt with by named tasks, never by logging in as root and never
 ## The highest speed of a port (#5)
 
 The survey gives each wired interface `speedMbps`, its speed now, and `maxSpeedMbps`, the highest its port supports: read from the driver's supported link modes (the `ETHTOOL_GLINKSETTINGS` ioctl, as `ethtool` does). It is left out when the driver does not say, when a supported mode is one this agent does not know, and when it would be below the speed now.
+
+### The look after a boot
+
+A machine puts its addresses back from its own network files when it starts. An address may have moved to another machine meanwhile, and the platform can release it here only once this machine reaches it. So the agent looks by itself (`internal/bootlook`), without the platform: for each address a signed take put here it sends the probes a take sends, and lets go of one that another machine answers for, on the interface and in the VLAN file, as a release does.
+
+- **Which addresses.** Only those in the agent's own record (`addresses.taken` in the state file): written by a `take`, also by one of an address that was here already, and removed by a `release`. A line in a VLAN file alone is not enough, because the profile's feature or a person may have written it. So an address taken by an agent from before the record stays until a `take` gives it again. The machine's own address is never touched.
+- **When.** Once for each kernel boot id. The first start of an agent that has no record of a boot is an installation or an update, not a boot, and looks at nothing; a restart only finishes a look the boot began. An address a `take` gave since the boot is not looked at.
+- **What counts.** Another machine answers two of the three probes: the address goes. Nobody answers and the VLAN's gateway answered just before: it stays, and that is settled. Anything else is unclear (a probe that cannot be sent, a silent gateway, one answer only, a machine that is only asking for the address itself, an answer from another interface of this machine): it stays, and is looked at again every 5 seconds until 5 minutes after the first look on an interface with a link. Then it stays for good. Without a link nothing is sent, and the look waits for one however long it takes.
+- **Beside tasks.** Each look takes the slot tasks run in, so it never runs while one does.
+- **Two machines that start together** may both let go. The platform then gives the address to the one it belongs on.
+
+The `addresses` observation is `{taken: [{address, vlanId}], letGo: [{address, vlanId, mac, at, bootId}], unclear: [{address, vlanId, why, bootId}]}`. `letGo` is what the agent let go of by itself and no `take` has put back since (the newest 16), with the hardware address that answered; `at` is this machine's clock. `unclear` is what the last boot's look kept without a clear answer. After letting go, the agent sends this and the `network` observation at its next check-in, without waiting for their interval.
 
 ## The boot observation (nuit-cloud/nuit-cloud#252)
 

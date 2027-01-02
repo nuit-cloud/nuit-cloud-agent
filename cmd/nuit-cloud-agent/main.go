@@ -1,7 +1,8 @@
 // nuit-cloud-agent is the program a Nuit Cloud Server runs so the platform can commission and look after it.
 //
 // It only ever calls out to the platform; it listens on nothing. It does only what the platform signs and its own catalog
-// allows (see ADR 0001 in the nuit-cloud repository).
+// allows (see ADR 0001 in the nuit-cloud repository), with one exception: after a boot it may by itself let go of an address a signed task
+// gave this machine, when another machine answers for it (package bootlook, ADR 0007).
 package main
 
 import (
@@ -11,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -21,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/bootlook"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/client"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/controlplane"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/ingress"
@@ -34,6 +37,7 @@ import (
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/runtimeinstall"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/state"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/survey"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/tenantaddress"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/update"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/volume"
 )
@@ -268,6 +272,7 @@ func run(args []string) error {
 		facts.PlatformHost = u.Hostname()
 	}
 	facts.TrustedKeyIDs = st.KeyIDs
+	facts.AddressRecord = st.AddressRecord
 	c.Observer = facts
 	machineTasks := &machinetaskrun.Agent{
 		Dir:       filepath.Join(*dir, "machine-tasks"),
@@ -292,6 +297,27 @@ func run(args []string) error {
 		exe = resolved
 	}
 	restart := &atomic.Bool{}
+	bootID := observe.BootID("/proc")
+	addresses := tenantaddress.Mover{
+		Taken: func(a netip.Addr, vlanID int) {
+			if err := st.RecordTake(a.String(), vlanID, bootID); err != nil {
+				logger.Printf("could not save that %s was given to this machine: %v", a, err)
+			}
+		},
+		Released: func(a netip.Addr, vlanID int) {
+			if err := st.RecordRelease(a.String(), vlanID); err != nil {
+				logger.Printf("could not save that %s was released: %v", a, err)
+			}
+		},
+	}
+	look := bootlook.Looker{
+		State: st, Network: addresses, BootID: bootID, Log: logger.Printf,
+		Uptime:  func() (time.Duration, error) { return bootlook.Uptime("/proc") },
+		Changed: func() { c.SendAgain(observe.Network); c.SendAgain(observe.Addresses) },
+	}
+	if _, letGo, _ := st.AddressRecord(); len(letGo) > 0 {
+		c.SendAgain(observe.Network) // the platform may not have heard yet: the agent may have been restarted before it could say so
+	}
 	l := &loop.Loop{
 		State:    st,
 		Platform: c,
@@ -308,6 +334,7 @@ func run(args []string) error {
 		Route:        c.Route,
 		ClockOffset:  c.ClockOffset,
 		MachineTasks: machineTasks,
+		AfterStart:   look.Run,
 		Runner: runner.Runner{
 			Version:             version,
 			Survey:              func(ctx context.Context) survey.Report { return survey.Collect(ctx, survey.Real()) },
@@ -321,6 +348,7 @@ func run(args []string) error {
 			Keys:                st,
 			Volumes:             volume.Mover{Platform: c},
 			OCISaaSCertificates: ocisaascerts.Installer{Bundles: runtimeinstall.Stager{BaseURL: c.BaseURL, HTTP: c, Dir: filepath.Join(*dir, "stage")}, WorkDir: filepath.Join(*dir, "stage")},
+			TenantAddresses:     addresses,
 			Restart:             restart,
 		},
 		Guard:   update.Guard{ExePath: exe, Version: version, State: st},

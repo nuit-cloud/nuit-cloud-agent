@@ -78,6 +78,11 @@ type Loop struct {
 	// MachineTasks runs signed task definitions (ADR 0007). Nil: runs the platform sends are only logged.
 	MachineTasks *machinetaskrun.Agent
 
+	// AfterStart, if set, runs beside the check-ins from the start, whether or not the platform answers, until it returns or ctx ends (the look
+	// after a boot). What it does to the machine it does through slot, which runs fn in the one-at-a-time slot the tasks use and returns
+	// false, without running it, when a task has the slot.
+	AfterStart func(ctx context.Context, slot func(fn func()) bool)
+
 	mu      sync.Mutex
 	running bool
 	wg      sync.WaitGroup
@@ -228,6 +233,16 @@ func (l *Loop) release() {
 	l.mu.Unlock()
 }
 
+// inSlot runs fn here and now in the one-at-a-time slot; false when the slot is taken.
+func (l *Loop) inSlot(fn func()) bool {
+	if !l.claim() {
+		return false
+	}
+	defer l.release()
+	fn()
+	return true
+}
+
 // startJob runs fn in the background in the one-at-a-time slot; false when the slot is taken.
 func (l *Loop) startJob(fn func()) bool {
 	if !l.claim() {
@@ -334,6 +349,13 @@ func (l *Loop) sleep(ctx context.Context, d time.Duration) {
 func (l *Loop) Run(ctx context.Context) {
 	if l.Guard != nil && l.Guard.Started() {
 		l.rollback("it has restarted too many times without proving itself")
+	}
+	if l.AfterStart != nil && ctx.Err() == nil {
+		l.wg.Add(1)
+		go func() {
+			defer l.wg.Done()
+			l.AfterStart(ctx, l.inSlot)
+		}()
 	}
 	failures := 0
 	var outageSince time.Time

@@ -59,6 +59,8 @@ type Client struct {
 	// wanted is what the platform last asked to be sent with the check-in; sent is what the agent last sent of each kind, and when it last read it.
 	wanted []Want
 	sent   map[string]sentRecord
+	// again counts, for each kind, the requests to read and send it that no check-in has met yet (SendAgain).
+	again map[string]int
 	// preferred is the route that worked last: 0 is the name, n is fallbacks[n-1].
 	preferred int
 }
@@ -399,9 +401,10 @@ func (c *Client) due(ctx context.Context) ([]Observation, []sentUpdate) {
 		}
 		c.mu.Lock()
 		rec, had := c.sent[w.Kind]
+		again := c.again[w.Kind]
 		c.mu.Unlock()
 		interval := time.Duration(w.IntervalSeconds) * time.Second
-		if had && now.Sub(rec.readAt) < interval {
+		if again == 0 && had && now.Sub(rec.readAt) < interval {
 			continue
 		}
 		data, version, err := c.Observer.Collect(ctx, w.Kind)
@@ -409,13 +412,13 @@ func (c *Client) due(ctx context.Context) ([]Observation, []sentUpdate) {
 			continue
 		}
 		rec.readAt = now
-		if version == w.Have {
+		if again == 0 && version == w.Have {
 			// the platform already holds exactly this: nothing to send
 			updates = append(updates, sentUpdate{kind: w.Kind, rec: sentRecord{version: version, sentAt: rec.sentAt, readAt: now}})
 			continue
 		}
 		list = append(list, Observation{Kind: w.Kind, ObservedAt: now.UTC().Format(time.RFC3339), Version: version, Data: data})
-		updates = append(updates, sentUpdate{kind: w.Kind, rec: sentRecord{version: version, sentAt: now, readAt: now}})
+		updates = append(updates, sentUpdate{kind: w.Kind, again: again, rec: sentRecord{version: version, sentAt: now, readAt: now}})
 	}
 	return list, updates
 }
@@ -423,6 +426,19 @@ func (c *Client) due(ctx context.Context) ([]Observation, []sentUpdate) {
 type sentUpdate struct {
 	kind string
 	rec  sentRecord
+	// again is how many requests to send it again this reading meets: one made since it was read is not among them.
+	again int
+}
+
+// SendAgain has a kind read at the next check-in and sent whatever version the platform holds: something changed that an unchanged version
+// would hide, or that should not wait for the interval. It counts only while the platform asks for the kind.
+func (c *Client) SendAgain(kind string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.again == nil {
+		c.again = map[string]int{}
+	}
+	c.again[kind]++
 }
 
 // CheckIn is the routine call. It carries the observations the platform asked for that are due.
@@ -451,6 +467,9 @@ func (c *Client) CheckIn(ctx context.Context) (*CheckInResponse, error) {
 		}
 		for _, u := range updates {
 			c.sent[u.kind] = u.rec
+			if u.again > 0 {
+				c.again[u.kind] -= u.again
+			}
 		}
 		if out.Observe != nil {
 			c.wanted = c.wanted[:0]

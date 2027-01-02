@@ -170,6 +170,9 @@ type Mover struct {
 	IP func(ctx context.Context, args ...string) (string, error)
 	// ARP sends the probes and announcements; nil uses a packet socket (Linux only).
 	ARP ARP
+	// Taken is told of an address a take has put, or made sure of, on this machine and in its file; Released of one a release took off both.
+	// nil: nobody is told.
+	Taken, Released func(a netip.Addr, vlanID int)
 	// Sleep waits between two announcements; nil waits for real.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -255,6 +258,7 @@ type iface struct {
 	Index    int         `json:"ifindex"`
 	Name     string      `json:"ifname"`
 	MAC      string      `json:"address"`
+	Flags    []string    `json:"flags,omitempty"`
 	Addrs    []ifaceAddr `json:"addr_info"`
 	LinkInfo *linkInfo   `json:"linkinfo,omitempty"`
 }
@@ -678,6 +682,9 @@ func (m Mover) Release(ctx context.Context, p Params) (ReleaseResult, error) {
 		}
 	}
 	res.FileChanged = changed
+	if m.Released != nil {
+		m.Released(a, p.VLANID)
+	}
 	return res, nil
 }
 
@@ -782,6 +789,10 @@ func (m Mover) Take(ctx context.Context, p Params) (TakeResult, error) {
 		}
 	}
 	res.FileChanged = fileChange
+	// it is here and in the file now, whatever comes of the announcements below
+	if m.Taken != nil {
+		m.Taken(a, p.VLANID)
+	}
 	for _, e := range secondariesFirst(old) {
 		if _, err := m.ip(ctx, "addr", "del", fmt.Sprintf("%s/%d", a, e.PrefixLen), "dev", mc.vif.Name); err != nil {
 			return TakeResult{}, fmt.Errorf("%s is on %s with /%d, but its old /%d could not be removed (taking it again does): %w", a, mc.vif.Name, p.Prefix, e.PrefixLen, err)

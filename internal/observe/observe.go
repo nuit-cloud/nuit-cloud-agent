@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/cmdrec"
+	"github.com/nuit-cloud/nuit-cloud-agent/internal/state"
 	"github.com/nuit-cloud/nuit-cloud-agent/internal/volume"
 )
 
@@ -208,6 +209,8 @@ type Collector struct {
 	ReadBundleRecord func() (string, error)
 	// TrustedKeyIDs returns the ids of the task-signing keys the agent trusts (state.State.KeyIDs).
 	TrustedKeyIDs func() []string
+	// AddressRecord returns what the agent remembers of the addresses tasks gave this machine (state.State.AddressRecord).
+	AddressRecord func() ([]state.TakenAddress, []state.LetGoAddress, []state.UnclearAddress)
 	// ReadFirewallRules returns the text of the firewall's rules file (FirewallRules); nil means the mode is not read (it is reported off).
 	ReadFirewallRules func() (string, error)
 	// ReadIngressState returns the text of a file the ingress profile records (`settings` or `revision` in ingress.StateDir); nil means
@@ -331,7 +334,7 @@ func realInterfaces() []Interface {
 
 // Known says whether this agent can collect a kind. A kind the platform asks for that is not here is simply not sent.
 func (c Collector) Known(kind string) bool {
-	return kind == Network || kind == Clock || kind == Runtime || kind == DNS || kind == TaskKeys || kind == Firewall || kind == Ingress || kind == Boot || kind == Power
+	return kind == Network || kind == Clock || kind == Runtime || kind == DNS || kind == TaskKeys || kind == Firewall || kind == Ingress || kind == Boot || kind == Power || kind == Addresses
 }
 
 // Collect reads one kind: what is sent as the observation's `data`, and its version. The version is a digest of what the fact *is*, so a fact that has
@@ -375,6 +378,9 @@ func (c Collector) Collect(ctx context.Context, kind string) (any, string, error
 	}
 	if kind == Power {
 		return c.power(ctx)
+	}
+	if kind == Addresses {
+		return c.addresses()
 	}
 	if kind != Network {
 		return nil, "", nil

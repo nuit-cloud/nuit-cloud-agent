@@ -39,6 +39,8 @@ type State struct {
 	Resolvers []string `json:"controlPlaneResolvers,omitempty"`
 	// PendingUpdate is set while a freshly installed version has not yet proved itself by checking in (see package update).
 	PendingUpdate *PendingUpdate `json:"pendingUpdate,omitempty"`
+	// Addresses is which addresses signed tasks gave this machine, and the look at them after a boot (addresses.go).
+	Addresses *Addresses `json:"addresses,omitempty"`
 
 	mu  sync.Mutex
 	dir string

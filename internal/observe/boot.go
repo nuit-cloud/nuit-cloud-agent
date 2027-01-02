@@ -29,18 +29,26 @@ var bootIDShape = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 // maxProcStat bounds what is read of /proc/stat (btime is near its end on a machine with many CPUs, but never this far in).
 const maxProcStat = 1 << 20
 
+// BootID is this boot's id under procRoot (/proc), or "" when it cannot be read or is not one.
+func BootID(procRoot string) string {
+	raw, err := readCapped(filepath.Join(procRoot, "sys", "kernel", "random", "boot_id"), 128)
+	if err != nil {
+		return ""
+	}
+	if id := strings.TrimSpace(raw); bootIDShape.MatchString(id) {
+		return id
+	}
+	return ""
+}
+
 // boot reads the boot id and the boot time from ProcRoot. Without a boot id of the right shape nothing is sent (the observation is that id); a
 // missing or malformed btime leaves bootedAt out and still sends the id.
 func (c Collector) boot() (any, string, error) {
 	if c.ProcRoot == "" {
 		return nil, "", nil
 	}
-	raw, err := readCapped(filepath.Join(c.ProcRoot, "sys", "kernel", "random", "boot_id"), 128)
-	if err != nil {
-		return nil, "", nil
-	}
-	id := strings.TrimSpace(raw)
-	if !bootIDShape.MatchString(id) {
+	id := BootID(c.ProcRoot)
+	if id == "" {
 		return nil, "", nil
 	}
 	facts := BootFacts{BootID: id}

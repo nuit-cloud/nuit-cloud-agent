@@ -350,3 +350,38 @@ func TestEveryKindThePlatformAsksForIsSent(t *testing.T) {
 		t.Errorf("sent %v", sent)
 	}
 }
+
+func TestAKindAskedForAgainIsSentAtOnceThoughNothingInItChanged(t *testing.T) {
+	p := &obsPlatform{t: t}
+	down := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		p.handler(w, r)
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "1", true)
+	c.Observer = &fakeObserver{version: "v1"}
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	c.Now = func() time.Time { return now }
+	call := func() {
+		now = now.Add(30 * time.Second)
+		_, _ = c.CheckIn(context.Background())
+	}
+	call()
+	call() // sent for the first time
+	c.SendAgain("network")
+	down = true
+	call() // not heard: still to be sent
+	down = false
+	call()
+	if !p.sentOn(len(p.bodies) - 1) {
+		t.Fatal("not sent again")
+	}
+	call()
+	if p.sentOn(len(p.bodies) - 1) {
+		t.Fatal("sent more than once")
+	}
+}

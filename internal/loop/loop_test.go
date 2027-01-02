@@ -594,3 +594,31 @@ func TestAnAbsurdOffsetIsNotTrusted(t *testing.T) {
 		t.Error("an offset of years is ignored, so the task stays expired")
 	}
 }
+
+func TestWhatRunsAfterTheStartNeedsNoPlatformAndNeverRunsBesideATask(t *testing.T) {
+	l, p, _, _ := setup(t)
+	p.checkIn = errors.New("no route to host")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l.Sleep = func(c context.Context, _ time.Duration) { <-c.Done() }
+	if !l.claim() { // a task has the slot
+		t.Fatal("the slot is not free")
+	}
+	var refused, ran, taskToo bool
+	l.AfterStart = func(_ context.Context, slot func(func()) bool) {
+		refused = !slot(func() { t.Error("ran beside a task") })
+		l.release()
+		ran = slot(func() { taskToo = l.claim() })
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() { l.Run(ctx); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	if !refused || !ran || taskToo || !l.claim() {
+		t.Errorf("refused %v, ran %v, a task ran beside it %v", refused, ran, taskToo)
+	}
+}
