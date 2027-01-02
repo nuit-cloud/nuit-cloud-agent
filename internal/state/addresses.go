@@ -12,7 +12,7 @@ import (
 // An agent from before this record drops it when it saves the state. The next agent that knows it then starts afresh, which means it keeps
 // every address until a task gives it again.
 type Addresses struct {
-	// Taken are the addresses a signed take put, or made sure of, on this machine and no release has taken off since.
+	// Taken are the addresses a signed take put, or made sure of, on this machine and no release has taken off since, nor a look found gone.
 	Taken []TakenAddress `json:"taken,omitempty"`
 	// LetGo are the addresses the agent let go of by itself and no take has put back since; the newest maxLetGo.
 	LetGo []LetGoAddress `json:"letGo,omitempty"`
@@ -112,7 +112,8 @@ func (s *State) RecordTake(address string, vlanID int, bootID string) error {
 	return s.saveLocked()
 }
 
-// RecordRelease forgets an address a signed release took off this machine, and saves if it was known.
+// RecordRelease forgets an address that is no longer on this machine (a signed release took it off, or the look after a boot found it
+// gone), and saves if it was known.
 func (s *State) RecordRelease(address string, vlanID int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

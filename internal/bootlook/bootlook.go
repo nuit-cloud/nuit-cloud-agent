@@ -9,6 +9,8 @@
 //
 //   - it only ever lets go of an address, it never adds one;
 //   - only of an address in the agent's own record of what signed takes put here (state.Addresses), and never of the machine's own;
+//   - an address the look finds gone, from the interface and from the file, is forgotten: put back by hand later, it is not one a take put
+//     here. One that is missing because its interface is not up yet is still in the file, and is waited for;
 //   - only on a clear answer from another machine, twice. A probe that cannot be sent, silence on a network that is not shown to work, or
 //     anything else that is unclear means the address stays;
 //   - once for each boot, told by the kernel's boot id. A restart or an update of the agent is not a boot; it only finishes a look the boot
@@ -141,7 +143,12 @@ func (l Looker) one(ctx context.Context, t state.TakenAddress, waits map[int]str
 		}
 		return false
 	case tenantaddress.NotHere:
-		l.settle(t, "")
+		// It was let go of and that was not written down, or it was taken off by hand. Whoever puts it here next, it is no longer there by
+		// that take.
+		l.Log("%s is no longer on this machine: forgetting that it was given to it", t.Address)
+		if err := l.State.RecordRelease(t.Address, t.VLANID); err != nil {
+			l.Log("could not save that %s is no longer on this machine: %v", t.Address, err)
+		}
 		return true
 	case tenantaddress.Quiet:
 		l.Log("nobody else answers for %s: it stays", t.Address)

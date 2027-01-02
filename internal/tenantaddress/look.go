@@ -2,10 +2,12 @@ package tenantaddress
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"regexp"
 	"strings"
 )
@@ -16,7 +18,8 @@ type Standing int
 const (
 	// Waiting: the VLAN's interface is not there yet, or has no link. Nothing was sent.
 	Waiting Standing = iota
-	// NotHere: the address is neither on the VLAN's interface nor in its file, or it is this machine's own. There is nothing to let go of.
+	// NotHere: the address is neither on the VLAN's interface nor in its file (or the file is gone and no interface has the address), or it
+	// is this machine's own. There is nothing to let go of.
 	NotHere
 	// Quiet: nobody answered for the address, on a network that was shown to carry question and answer.
 	Quiet
@@ -69,6 +72,9 @@ func (i iface) linkUp() bool {
 func (m Mover) LookAt(ctx context.Context, a netip.Addr, vlanID int) Look {
 	mc, err := m.read(ctx, Params{VLANID: vlanID})
 	if err != nil {
+		if m.gone(ctx, a, vlanID) {
+			return Look{Standing: NotHere}
+		}
 		return Look{Standing: Waiting, Why: err.Error()}
 	}
 	_, inFile := withoutAddress(mc.content, a)
@@ -126,6 +132,25 @@ func (m Mover) LookAt(ctx context.Context, a netip.Addr, vlanID int) Look {
 		return Look{Standing: Unclear, Why: why}
 	}
 	return Look{Standing: Quiet}
+}
+
+// gone says whether the VLAN's file does not exist and no interface has the address: then nothing will put it here, however long one waits.
+// An interface that is missing while its file is there may still come up.
+func (m Mover) gone(ctx context.Context, a netip.Addr, vlanID int) bool {
+	if _, err := os.Lstat(File(m.Root, vlanID)); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	out, err := m.ip(ctx, "-d", "-j", "addr", "show")
+	var ifaces []iface
+	if err != nil || json.Unmarshal([]byte(out), &ifaces) != nil {
+		return false
+	}
+	for _, i := range ifaces {
+		if _, on := i.has(a); on {
+			return false
+		}
+	}
+	return true
 }
 
 // LetGo takes an address another machine answers for off this machine, live and out of the VLAN's file: a release, which never takes off
